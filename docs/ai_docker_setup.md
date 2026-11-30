@@ -207,7 +207,7 @@ During inference, Julia and Docker exchange volume patches via a shared director
 ## 📦 Building & Testing the Windows Installer
 
 For instructions on building and packaging the standalone Windows installer:
-- See the dedicated packaging guide: [`src/packaging/README.md`](file:///D:/MedEye3d.jl/src/packaging/README.md).
+- See the dedicated packaging guide: [`src/packaging/README.md`](../src/packaging/README.md).
 - Quick clean rebuild command:
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\src\packaging\build_installer.ps1 -Clean

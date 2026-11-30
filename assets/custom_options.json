@@ -4,7 +4,11 @@
         "TEchnical Artifact - Edge of acquisition",
         "Inflamma",
         "Inflammation",
-        "Model Error"
+        "Model Error",
+        "model",
+        "contamination",
+        "inflammation",
+        "Contamination"
     ],
     "Inner Texture/HU": [
         "Heterogenous"
@@ -18,7 +22,8 @@
     ],
     "Anatomic Location": [
         "Bone",
-        "Seminal Vesicle"
+        "Seminal Vesicle",
+        "Urinary system"
     ],
     "Anatomical Sublocation": [
         "Axial Skeleton",
@@ -27,20 +32,33 @@
         "Axillary",
         "Inguinal",
         "Obturator",
-        "Seminal Vesicle"
+        "Seminal Vesicle",
+        "Internal Iliac",
+        "External Iliac",
+        "Common Iliac"
     ],
     "Alternative Hypothesis (False Positive)": [
         "Technical Artifact from foreign body",
         "TEchnical Artifact - Edge of acquisition",
         "Inflamma",
         "Inflammation",
-        "Model Error"
+        "Model Error",
+        "model",
+        "contamination",
+        "inflammation",
+        "Contamination"
     ],
     "Lesion Orientation": [
         "Anterior-Posterior (AP) Orientation of Long Axis",
         "anterior posterior orientation of long axis",
         "long axis hour 5",
         "long axis hour 7"
+    ],
+    "Macroscopic Pattern": [
+        "Typical spread pattern"
+    ],
+    "Macro Pattern": [
+        "Typical spread pattern"
     ],
     "Inner Texture / Density / Attenuation": [
         "Heterogenous"

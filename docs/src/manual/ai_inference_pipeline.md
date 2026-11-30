@@ -130,9 +130,11 @@ docker logs medeye3d-ai --tail 100
 
 ---
 
-## 6. Detailed Setup & Windows Docker Guide
+## 6. Detailed Setup, Checkpoints & Windows Docker Guide
 
-For complete instructions on running Docker on Windows (WSL 2 backend, GPU passthrough, and PowerShell automation), see:
-- [`docs/ai_docker_setup.md`](file:///D:/MedEye3d.jl/docs/ai_docker_setup.md)
-- Packaging & Installer Guide: [`src/packaging/README.md`](file:///D:/MedEye3d.jl/src/packaging/README.md)
+For complete instructions on running Docker on Windows (WSL 2 backend, GPU passthrough, and PowerShell automation), obtaining licenses/tokens, and downloading the external and semi-supervised 3D edge model checkpoints (hosted under XNAT `temp/SEMISUPERVISED_EDGE_MODELS`), see:
+- [External Models, Checkpoints & Token Setup](../../preprocessing/external_models_and_tokens.md)
+- [Preprocessing Documentation Hub (`docs/preprocessing/`)](../../preprocessing/README.md)
+- [`docs/ai_docker_setup.md`](../../ai_docker_setup.md)
+- Packaging & Installer Guide: [`src/packaging/README.md`](../../../src/packaging/README.md)
 

@@ -1,7 +1,7 @@
 # MedEye3d XNAT Integration: Architecture & User Guide
 
 > [!NOTE]
-> For a complete operational manual covering Docker setup, TotalSegmentator/lymph node mask reuse, Lutetium pipelines, MRI registration/preprocessing scripts, and XNAT storage conventions, see the **[Preprocessing & XNAT Guide](preprocessing_and_xnat_guide.md)**.
+> For a complete operational manual covering Docker setup, TotalSegmentator/lymph node mask reuse, Lutetium pipelines, MRI registration/preprocessing scripts, and XNAT storage conventions, see the **[Preprocessing & XNAT Guide](preprocessing_and_xnat_guide.md)** and the detailed modality manuals in **[`docs/preprocessing/`](preprocessing/README.md)** (including **[External Models, Tokens & XNAT `temp` Edge Checkpoints](preprocessing/external_models_and_tokens.md)**).
 
 ## 1. Overview & System Goals
 

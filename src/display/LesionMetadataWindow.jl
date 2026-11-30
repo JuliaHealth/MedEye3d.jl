@@ -49,7 +49,8 @@ export create_metadata_window, display_metadata_window, get_active_lesion_db, ge
        DEFAULT_SAVE_PATH,
        compute_lesion_suv_metrics, precompute_all_suv_metrics!, get_lesion_suv_metrics, _get_suv_max, _get_suv_mean, _get_suv_peak,
        load_metadata_presets, save_metadata_presets!, add_metadata_preset!,
-       propagate_metadata_to_descendants!, find_linked_descendants, is_field_manually_set_in_lesion
+       propagate_metadata_to_descendants!, find_linked_descendants, is_field_manually_set_in_lesion,
+       _validate_or_repair_hdf5!, _select_healthy_local_h5_candidate
 
 # Registry of all Menu widgets for global click-outside-to-close dismiss
 const _ALL_MENUS = Makie.Menu[]
@@ -76,6 +77,107 @@ struct LoadDBMessage <: DBMessage
 end
 
 export create_metadata_window, load_annotations, save_annotations, load_annotations_hdf5, save_annotations_hdf5, persist_to_active_dataset_h5!, get_lesion_state, display_metadata_window, parse_lesion_id
+
+const _HDF5_MAGIC = UInt8[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
+
+function _has_hdf5_magic(path::AbstractString)::Bool
+    (!isfile(path) || islink(path) || filesize(path) <= 1024) && return false
+    try
+        open(path, "r") do io
+            hdr = read(io, 8)
+            return length(hdr) == 8 && hdr == _HDF5_MAGIC
+        end
+    catch
+        return false
+    end
+end
+
+function _clear_hdf5_consistency_flags!(path::AbstractString)::Bool
+    h5clear_bin = Sys.which("h5clear")
+    h5clear_bin === nothing && return false
+    try
+        run(pipeline(`$h5clear_bin -s $path`; stdout=devnull, stderr=devnull))
+        return true
+    catch
+        return false
+    end
+end
+
+"""
+    _validate_or_repair_hdf5!(path; allow_h5clear=true) -> Bool
+
+Verify that `path` is a readable non-empty HDF5 file (magic header + openable).
+If opening fails due to stale libhdf5 write consistency flags (`status_flags != 0`
+from an interrupted session) and `allow_h5clear` is true, clear flags with
+`h5clear -s` under `_hdf5_io_lock` and re-test readability before returning.
+"""
+function _validate_or_repair_hdf5!(path::AbstractString; allow_h5clear::Bool=true)::Bool
+    _has_hdf5_magic(path) || return false
+    _can_open = () -> begin
+        HDF5.h5open(path, "r") do f
+            return haskey(f, "BASELINE") || !isempty(keys(f))
+        end
+    end
+    try
+        return lock(_MEH._hdf5_io_lock) do
+            _can_open()
+        end
+    catch e
+        err_str = sprint(showerror, e)
+        is_dirty_flag = occursin("already open for write", err_str) || occursin("h5clear", err_str)
+        if allow_h5clear && is_dirty_flag
+            @warn "[XNAT-CACHE] Detected dirty HDF5 consistency flag in $path — attempting h5clear -s recovery..."
+            repaired = lock(_MEH._hdf5_io_lock) do
+                _clear_hdf5_consistency_flags!(path) || return false
+                try
+                    return _can_open()
+                catch
+                    return false
+                end
+            end
+            if repaired
+                @info "[XNAT-CACHE] Recovered dirty HDF5 cache cleanly via h5clear: $path"
+                return true
+            end
+        end
+        @warn "[XNAT-CACHE] Unreadable/corrupted HDF5 file $path: $err_str"
+        return false
+    end
+end
+
+"""
+    _select_healthy_local_h5_candidate(repo_h5, cache_cands; allow_h5clear=true) -> Union{String, Nothing}
+
+Rank `repo_h5` and `cache_cands` by `mtime`, validating each HDF5 before selecting
+so an unopenable or corrupted cache file never masks a clean `repo_h5` or XNAT
+re-download. Unrepairable cache files and their `.xnat_meta.json` sidecars are purged.
+"""
+function _select_healthy_local_h5_candidate(
+    repo_h5::AbstractString,
+    cache_cands::AbstractVector{<:AbstractString};
+    allow_h5clear::Bool=true
+)::Union{String, Nothing}
+    raw_cands = String[]
+    !isempty(repo_h5) && isfile(repo_h5) && !islink(repo_h5) && filesize(repo_h5) > 1024 && push!(raw_cands, String(repo_h5))
+    for cand in cache_cands
+        if isfile(cand) && !islink(cand) && filesize(cand) > 1024
+            push!(raw_cands, String(cand))
+        end
+    end
+    isempty(raw_cands) && return nothing
+
+    # Check newest candidates first; purge unrepairable cache files so XNAT download can heal them
+    for cand in sort(unique(raw_cands); by=mtime, rev=true)
+        if _validate_or_repair_hdf5!(cand; allow_h5clear=allow_h5clear)
+            return cand
+        elseif cand != repo_h5
+            @warn "[XNAT-CACHE] Removing corrupted cache HDF5 so clean source can be used: $cand"
+            try rm(cand; force=true) catch; end
+            try rm("$(cand).xnat_meta.json"; force=true) catch; end
+        end
+    end
+    return nothing
+end
 
 # ── Skip no-op Observable updates (each avoided update saves ~1-5ms) ─────────
 """
@@ -1835,25 +1937,34 @@ function parse_lesion_id(id_str::String)::Union{Int, Nothing}
 end
 
 """
-    remove_lesion_from_ui!(lid::Int)
+    remove_lesion_from_ui!(lid::Int) -> Union{Nothing, Int}
 
-Removes a deleted lesion from the UI dropdown and selection list.
+Removes a deleted lesion from the UI dropdown and selection list, selecting
+the previous lesion in the queue (or the first remaining entry if none preceded it).
 """
-function remove_lesion_from_ui!(lid::Int)
+function remove_lesion_from_ui!(lid::Int)::Union{Nothing, Int}
     if haskey(_lmw_observables, :lesion_ids) && haskey(_lmw_observables, :active_lesion_id)
         l_ids = _lmw_observables[:lesion_ids]
         act_id = _lmw_observables[:active_lesion_id]
         curr = copy(l_ids[])
+        del_idx = findfirst(opt -> parse_lesion_id(opt) == lid, curr)
         filtered = filter(opt -> parse_lesion_id(opt) != lid, curr)
         if isempty(filtered)
             filtered = ["(none)"]
         end
+        target_opt = if del_idx !== nothing && del_idx > 1
+            filtered[min(del_idx - 1, length(filtered))]
+        else
+            filtered[1]
+        end
         l_ids[] = filtered
         cur_lid = parse_lesion_id(act_id[])
         if cur_lid == lid || !(act_id[] in filtered)
-            act_id[] = filtered[1]
+            act_id[] = target_opt
         end
+        return parse_lesion_id(act_id[])
     end
+    return nothing
 end
 
 """
@@ -4225,6 +4336,9 @@ function create_metadata_window(
     
     save_status_text = Observable("Ready")
     save_status_color = Observable(RGBf(0.4, 0.9, 0.4))
+    _xnat_upload_in_progress = Threads.Atomic{Bool}(false)
+    _lmw_observables[:save_status_text] = save_status_text
+    _lmw_observables[:xnat_upload_in_progress] = _xnat_upload_in_progress
 
     db_channel = Channel{Any}(32)
     Threads.@spawn begin
@@ -4266,9 +4380,11 @@ function create_metadata_window(
                                 try _MEH.save_measurements_to_h5() catch; end
                             end
                         catch; end
-                        @async begin
-                            save_status_text[] = "Saved OK $(Dates.format(Dates.now(), "HH:MM:SS"))"
-                            save_status_color[] = RGBf(0.4, 0.9, 0.4)
+                        if !_xnat_upload_in_progress[]
+                            @async begin
+                                save_status_text[] = "Saved OK $(Dates.format(Dates.now(), "HH:MM:SS"))"
+                                save_status_color[] = RGBf(0.4, 0.9, 0.4)
+                            end
                         end
                     catch e
                         @warn "Database save failed" e
@@ -4494,6 +4610,21 @@ function create_metadata_window(
     on(fig.scene.events.scroll) do scroll
         if !_scroll_ready[] || !_bbox_cache_ready[] || _any_menu_open()
             return Consume(true)
+        end
+        if scroll[2] != 0 && _MEH.is_heatgdt_mode_active()
+            kstate = events(fig).keyboardstate
+            is_lctrl = Makie.Keyboard.left_control in kstate
+            is_rctrl = Makie.Keyboard.right_control in kstate
+            is_lalt = Makie.Keyboard.left_alt in kstate
+            is_ralt = Makie.Keyboard.right_alt in kstate
+            if is_lctrl && !is_rctrl && !is_lalt && !is_ralt
+                is_shift = (Makie.Keyboard.left_shift in kstate) || (Makie.Keyboard.right_shift in kstate)
+                put!(channel, MakieEvents.HeatGDTSliderScrollEvent(:size, Float64(scroll[2]), is_shift))
+                return Consume(true)
+            elseif is_lalt && !is_ralt && !is_lctrl && !is_rctrl
+                put!(channel, MakieEvents.HeatGDTSliderScrollEvent(:dilation, Float64(scroll[2]), false))
+                return Consume(true)
+            end
         end
         # Push each scroll delta directly — debounce_time(16) handles coalescing
         delta = -scroll[2] * 0.03
@@ -5470,6 +5601,18 @@ function create_metadata_window(
         end
     end
 
+    function _resolve_save_xnat_target(h5_active::AbstractString, menu_proj, menu_subj_raw)::Tuple{String, String}
+        if !isempty(h5_active)
+            m_path = match(r"xnat_cache[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]", h5_active)
+            if m_path !== nothing
+                return (String(m_path.captures[1]), String(m_path.captures[2]))
+            end
+        end
+        p = menu_proj === nothing ? "" : String(strip(string(menu_proj)))
+        s = menu_subj_raw !== nothing ? _parse_subject_id(string(menu_subj_raw)) : ""
+        return (p, s)
+    end
+
     function _do_save_to_xnat(show_status::Bool=true)
         h5_active = _get_active_h5_path()
         _MEH_mod = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
@@ -5477,10 +5620,8 @@ function create_metadata_window(
         db_snap = deepcopy(lesion_db[])
 
         creds = _active_xnat_creds[]
-        proj = menu_xnat_proj.selection[]
-        subj_raw = menu_xnat_subj.selection[]
-        subj = subj_raw !== nothing ? _parse_subject_id(subj_raw) : ""
-        has_xnat = creds !== nothing && !isempty(proj) && proj != "(None)" && !isempty(subj)
+        proj, subj = _resolve_save_xnat_target(h5_active, menu_xnat_proj.selection[], menu_xnat_subj.selection[])
+        has_xnat = creds !== nothing && !isempty(proj) && proj != "(None)" && !isempty(subj) && subj != "(Select Project First)"
 
         mod_user = _get_current_username()
         is_mod = current_has_expert_edits[] || isfile(h5_active)
@@ -5526,65 +5667,95 @@ function create_metadata_window(
             ""
         end
 
+        if has_xnat && Threads.atomic_cas!(_xnat_upload_in_progress, false, true) != false
+            if show_status
+                save_status_text[] = "XNAT upload already running..."
+                save_status_color[] = RGBf(0.9, 0.8, 0.2)
+            end
+            return
+        end
+
         if show_status
-            save_status_text[] = has_xnat ? "Saving HDF5 & XNAT..." : "Saving HDF5..."
+            save_status_text[] = has_xnat ? "Flushing local HDF5 before XNAT upload..." : "Saving HDF5..."
             save_status_color[] = ACCENT
         end
 
         Threads.@spawn begin
             try
-                _MEH_mod.flush_all_dirty_masks!()
-                _MEH_mod.save_measurements_to_h5()
-            catch e
-                @warn "Async mask/measurement flush failed" e
-            end
-            if !isempty(h5_active) && isfile(h5_active)
                 try
-                    if is_ln_val
-                        save_ln_validations(db_snap, h5_active)
-                    else
-                        persist_to_active_dataset_h5!(db_snap, h5_active)
-                    end
+                    _MEH_mod.flush_all_dirty_masks!()
+                    _MEH_mod.save_measurements_to_h5()
                 catch e
-                    @warn "Failed persisting to active HDF5" e
+                    @warn "Async mask/measurement flush failed" e
                 end
-            end
+                if !isempty(h5_active) && isfile(h5_active)
+                    try
+                        if is_ln_val
+                            save_ln_validations(db_snap, h5_active)
+                        else
+                            persist_to_active_dataset_h5!(db_snap, h5_active)
+                        end
+                    catch e
+                        @warn "Failed persisting to active HDF5" e
+                    end
+                end
 
-            if has_xnat
-                ok_annot = XnatClient.save_annotations_to_xnat(creds, proj, subj, status_dict; local_expert_h5 = isfile(h5_active) ? h5_active : nothing)
-                ok_h5 = isfile(h5_active) ? XnatClient.upload_preprocessed_hdf5(creds, proj, subj, h5_active) : true
-                ok_edits = (!isempty(edits_h5) && isfile(edits_h5)) ? XnatClient.upload_lesion_edits_hdf5(creds, proj, subj, edits_h5) : true
-                @async begin
-                    if ok_annot && ok_h5 && ok_edits
-                        save_status_text[] = "Saved to XNAT OK $(Dates.format(Dates.now(), "HH:MM:SS"))"
-                        save_status_color[] = RGBf(0.4, 0.9, 0.4)
-                        u_disp = isempty(mod_users_display) ? mod_user : mod_users_display
-                        xnat_subject_status_text[] = is_mod ? "Status: PROCESSED [Modified by $u_disp]" : "Status: PREPROCESSED [Unmodified]"
-                        xnat_subject_status_color[] = is_mod ? RGBf(0.4, 0.9, 0.4) : RGBf(0.9, 0.8, 0.2)
-                        if is_mod && !isempty(proj) && !isempty(subj)
-                            umap = get!(raw_subject_users_cache, String(proj), Dict{String, Vector{String}}())
-                            umap[subj] = copy(all_mod_users)
-                            if haskey(raw_subjects_cache, String(proj))
-                                for (idx_s, es) in enumerate(raw_subjects_cache[String(proj)])
-                                    if _parse_subject_id(es) == subj
-                                        raw_subjects_cache[String(proj)][idx_s] = _format_xnat_subject_entry(:PROCESSED, all_mod_users, subj)
-                                        break
-                                    end
-                                end
-                                _build_fts!("patient_fts", raw_subjects_cache[String(proj)])
-                                _refresh_xnat_filter_options!(String(proj))
-                                _filter_and_set_subjects!(query = tb_patient_search.displayed_string[])
+                if has_xnat
+                    _mk_prog(stage::String) = (now_b::Int64, tot_b::Int64) -> begin
+                        mb_now = round(now_b / 1048576; digits=0)
+                        mb_tot = max(1.0, round(tot_b / 1048576; digits=0))
+                        pct = tot_b > 0 ? clamp(round(Int, 100 * now_b / tot_b), 0, 100) : 0
+                        @async begin
+                            if _xnat_upload_in_progress[]
+                                save_status_text[] = "Uploading XNAT ($stage): $(Int(mb_now))/$(Int(mb_tot)) MB ($(pct)%)"
+                                save_status_color[] = ACCENT
                             end
                         end
-                    else
-                        save_status_text[] = "XNAT Upload Failed"
-                        save_status_color[] = RGBf(0.9, 0.2, 0.2)
+                    end
+
+                    println("[SAVE-XNAT] Starting XNAT upload for $proj/$subj (edits=$(!isempty(edits_h5) && isfile(edits_h5)), main=$(isfile(h5_active)))"); flush(stdout)
+                    ok_annot = XnatClient.save_annotations_to_xnat(creds, proj, subj, status_dict)
+                    # Upload compact lesion_edits HDF5 before multi-GB main HDF5
+                    ok_edits = (!isempty(edits_h5) && isfile(edits_h5)) ? XnatClient.upload_lesion_edits_hdf5(creds, proj, subj, edits_h5; progress_cb=_mk_prog("edits")) : true
+                    ok_h5 = isfile(h5_active) ? XnatClient.upload_preprocessed_hdf5(creds, proj, subj, h5_active; progress_cb=_mk_prog("main")) : true
+                    println("[SAVE-XNAT] Upload finished for $proj/$subj: ok_annot=$ok_annot ok_edits=$ok_edits ok_h5=$ok_h5"); flush(stdout)
+                    _xnat_upload_in_progress[] = false
+                    @async begin
+                        if ok_annot && ok_h5 && ok_edits
+                            save_status_text[] = "Saved to XNAT OK $(Dates.format(Dates.now(), "HH:MM:SS"))"
+                            save_status_color[] = RGBf(0.4, 0.9, 0.4)
+                            u_disp = isempty(mod_users_display) ? mod_user : mod_users_display
+                            xnat_subject_status_text[] = is_mod ? "Status: PROCESSED [Modified by $u_disp]" : "Status: PREPROCESSED [Unmodified]"
+                            xnat_subject_status_color[] = is_mod ? RGBf(0.4, 0.9, 0.4) : RGBf(0.9, 0.8, 0.2)
+                            if is_mod && !isempty(proj) && !isempty(subj)
+                                umap = get!(raw_subject_users_cache, String(proj), Dict{String, Vector{String}}())
+                                umap[subj] = copy(all_mod_users)
+                                if haskey(raw_subjects_cache, String(proj))
+                                    for (idx_s, es) in enumerate(raw_subjects_cache[String(proj)])
+                                        if _parse_subject_id(es) == subj
+                                            raw_subjects_cache[String(proj)][idx_s] = _format_xnat_subject_entry(:PROCESSED, all_mod_users, subj)
+                                            break
+                                        end
+                                    end
+                                    _build_fts!("patient_fts", raw_subjects_cache[String(proj)])
+                                    _refresh_xnat_filter_options!(String(proj))
+                                    _filter_and_set_subjects!(query = tb_patient_search.displayed_string[])
+                                end
+                            end
+                        else
+                            save_status_text[] = "XNAT Upload Failed (a=$(ok_annot ? "✓" : "✗") e=$(ok_edits ? "✓" : "✗") m=$(ok_h5 ? "✓" : "✗"))"
+                            save_status_color[] = RGBf(0.9, 0.2, 0.2)
+                        end
+                    end
+                else
+                    @async begin
+                        save_status_text[] = "Saved Locally $(Dates.format(Dates.now(), "HH:MM:SS"))"
+                        save_status_color[] = RGBf(0.4, 0.9, 0.4)
                     end
                 end
-            else
-                @async begin
-                    save_status_text[] = "Saved Locally $(Dates.format(Dates.now(), "HH:MM:SS"))"
-                    save_status_color[] = RGBf(0.4, 0.9, 0.4)
+            finally
+                if has_xnat
+                    _xnat_upload_in_progress[] = false
                 end
             end
         end
@@ -5619,6 +5790,10 @@ function create_metadata_window(
                         _refresh_xnat_projects_and_subjects!(creds)
                     else
                         _update_auth_status!(nothing; offline=offline)
+                        cur_proj = menu_xnat_proj.selection[]
+                        if cur_proj !== nothing && cur_proj != "(None)"
+                            _fetch_and_populate_subjects!(String(strip(cur_proj)))
+                        end
                     end
                 end,
                 on_close = () -> begin
@@ -5699,17 +5874,10 @@ function create_metadata_window(
                 end
             end
         else
-            # Determine freshest available local HDF5 (between repo_h5 and xnat_cache copies)
-            local_cands = String[]
-            !isempty(repo_h5) && isfile(repo_h5) && !islink(repo_h5) && filesize(repo_h5) > 1024 && push!(local_cands, repo_h5)
-            for cand_h5 in (target_h5, flat_cache_h5, flat_short_h5)
-                if isfile(cand_h5) && !islink(cand_h5) && filesize(cand_h5) > 1024
-                    push!(local_cands, cand_h5)
-                end
-            end
+            cache_cands = String[target_h5, flat_cache_h5, flat_short_h5]
+            freshest_local = _select_healthy_local_h5_candidate(repo_h5, cache_cands; allow_h5clear=true)
 
-            if !isempty(local_cands)
-                freshest_local = local_cands[argmax([mtime(p) for p in local_cands])]
+            if freshest_local !== nothing
                 if creds !== nothing
                     remote_is_newer, dl_reason = try
                         XnatClient.is_remote_newer_than_local(creds, proj, subj, freshest_local)
@@ -5722,15 +5890,19 @@ function create_metadata_window(
                 end
 
                 if !remote_is_newer
-                    if !isempty(repo_h5) && isfile(repo_h5) && filesize(repo_h5) > 1024 && freshest_local == repo_h5
-                        if !isfile(target_h5) || filesize(target_h5) <= 1024 || mtime(repo_h5) > mtime(target_h5) + 2.0
+                    if !isempty(repo_h5) && freshest_local == repo_h5
+                        if !isfile(target_h5) || filesize(target_h5) <= 1024 || mtime(repo_h5) > mtime(target_h5) + 2.0 || !_validate_or_repair_hdf5!(target_h5; allow_h5clear=true)
                             mkpath(target_dir)
+                            tmp_seed = "$(target_h5).seed.$(getpid()).tmp"
                             try
-                                cp(repo_h5, target_h5, force=true)
-                                run(`touch -r $repo_h5 $target_h5`)
-                            catch; end
+                                cp(repo_h5, tmp_seed, force=true)
+                                run(`touch -r $repo_h5 $tmp_seed`)
+                                mv(tmp_seed, target_h5; force=true)
+                            catch
+                                try rm(tmp_seed; force=true) catch; end
+                            end
                         end
-                        use_h5 = (isfile(target_h5) && filesize(target_h5) > 1024) ? target_h5 : repo_h5
+                        use_h5 = _validate_or_repair_hdf5!(target_h5; allow_h5clear=true) ? target_h5 : repo_h5
                         println("[XNAT] Using local repo preprocessed HDF5 for $subj: $use_h5 ($(round(filesize(use_h5)/1048576, digits=1)) MB)"); flush(stdout)
                         xnat_subject_status_text[] = "Status: PREPROCESSED [PRE]"
                         xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
@@ -5738,16 +5910,12 @@ function create_metadata_window(
                         _switch_to_hdf5!(use_h5)
                         return
                     end
-                    for cand_h5 in (target_h5, flat_cache_h5, flat_short_h5)
-                        if isfile(cand_h5) && !islink(cand_h5) && filesize(cand_h5) > 1024
-                            println("[XNAT] Patient '$subj' preprocessed HDF5 found in local xnat_cache: $cand_h5"); flush(stdout)
-                            xnat_subject_status_text[] = "Status: PREPROCESSED [PRE]"
-                            xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
-                            _set_xnat_progress!(50.0, "Found cached HDF5 for $short_pat ($(round(filesize(cand_h5)/1048576, digits=1)) MB)...")
-                            _switch_to_hdf5!(cand_h5)
-                            return
-                        end
-                    end
+                    println("[XNAT] Patient '$subj' preprocessed HDF5 found in local xnat_cache: $freshest_local"); flush(stdout)
+                    xnat_subject_status_text[] = "Status: PREPROCESSED [PRE]"
+                    xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
+                    _set_xnat_progress!(50.0, "Found cached HDF5 for $short_pat ($(round(filesize(freshest_local)/1048576, digits=1)) MB)...")
+                    _switch_to_hdf5!(freshest_local)
+                    return
                 end
             end
         end
@@ -5821,7 +5989,7 @@ function create_metadata_window(
                 cache_base = XnatPreloader.get_local_cache_dir(proj, "")
                 proj_cache = dirname(cache_base)
                 if isdir(proj_cache)
-                    subjs = filter(d -> isdir(joinpath(proj_cache, d)), readdir(proj_cache))
+                    subjs = sort(filter(d -> isdir(joinpath(proj_cache, d)) && !startswith(d, "."), readdir(proj_cache)))
                 end
             end
             if isempty(subjs)
@@ -6226,11 +6394,19 @@ function create_metadata_window(
                         xnat_server_status_color[] = RGBf(0.8, 0.5, 0.3)
                         btn_xnat_login.label[] = "Connect"
                     end
+                    cur_proj = menu_xnat_proj.selection[]
+                    if cur_proj !== nothing && cur_proj != "(None)"
+                        _fetch_and_populate_subjects!(String(strip(cur_proj)))
+                    end
                 end
             end
         else
             @async begin
                 _update_auth_status!(nothing)
+                cur_proj = menu_xnat_proj.selection[]
+                if cur_proj !== nothing && cur_proj != "(None)"
+                    _fetch_and_populate_subjects!(String(strip(cur_proj)))
+                end
             end
         end
     end
@@ -6682,7 +6858,11 @@ function create_metadata_window(
     on(btn_view_mode.clicks) do _
         current_paint_mode[] = :view
         btn_paint.buttoncolor[] = BG_PNL; btn_erase.buttoncolor[] = BG_PNL; btn_view_mode.buttoncolor[] = BLU_BTN
-        put!(channel, PaintValEvent(-1, false))
+        move_lesion_active[] = false
+        btn_move_lesion.buttoncolor[] = BG_PNL
+        _ROMCAD._heatgdt_mode_active[] = false
+        _MEH._vk_heat_active[] = false
+        put!(channel, MakieEvents.ViewModeEvent())
         _MEH.set_workflow_state!(_MEH.ScientificWorkflow.WF_LESION_REVIEW)
     end
     
@@ -6921,21 +7101,37 @@ function create_metadata_window(
     end
 
     seg_r3_tt = nr!()
-    Label(g[seg_r3_tt, 1:4], "Mode: [1-Click]/[Wand] | θ: size | K: steps | Edge | Dilate | Smooth", halign=:center, fontsize=9, color=SUBTXT)
+    Label(g[seg_r3_tt, 1:4], "Edge: ⇧G Cycle, ⇧B Both, ⇧T CT, ⇧P PET | LCtrl+Scr Size, LAlt+Scr Dilate", halign=:center, fontsize=9, color=SUBTXT)
     rowsize!(g, seg_r3_tt, Fixed(15)); register_fixed_row!(seg_r3_tt, 15)
 
+    _syncing_posthoc_slider = Ref{Bool}(false)
     on(slider_heatgdt_posthoc.value) do val
-        base_theta = _MEH.heatgdt_theta[]
-        new_theta = _MEH._compute_posthoc_theta(base_theta, val)
-        
-        @async try
-            put!(channel, MakieEvents.HeatGDTPosthocSizeEvent(new_theta))
-        catch e
-            @warn "Failed to dispatch posthoc size event: $e"
+        if !_syncing_posthoc_slider[]
+            _MEH.heatgdt_posthoc_size_offset[] = Float64(val)
+            base_theta = _MEH.heatgdt_theta[]
+            new_theta = _MEH._compute_posthoc_theta(base_theta, val)
+            @async try
+                put!(channel, MakieEvents.HeatGDTPosthocSizeEvent(new_theta, Float64(val)))
+            catch e
+                @warn "Failed to dispatch posthoc size event: $e"
+            end
+        end
+    end
+    if _MEH.heatgdt_posthoc_size_offset isa Observable
+        on(_MEH.heatgdt_posthoc_size_offset) do off_val
+            if abs(Float64(slider_heatgdt_posthoc.value[]) - Float64(off_val)) > 1.0e-4
+                _syncing_posthoc_slider[] = true
+                try
+                    set_close_to!(slider_heatgdt_posthoc, Float64(off_val))
+                finally
+                    _syncing_posthoc_slider[] = false
+                end
+            end
         end
     end
 
     on(btn_posthoc_reset.clicks) do _
+        _MEH.heatgdt_posthoc_size_offset[] = 0.0
         set_close_to!(slider_heatgdt_posthoc, 0.0)
     end
 
@@ -7620,6 +7816,10 @@ function create_metadata_window(
         btn_move_lesion.clicks[] = btn_move_lesion.clicks[] + 1
     end
 
+    # Observable for GLFW Ctrl+R / F10 handler to open the translated English Prior Report window
+    obs_open_prior_report = Observable(0)
+    _lmw_observables[:obs_open_prior_report] = obs_open_prior_report
+
     # Observable for GLFW KEY_Y / Shift+KEY_C handler to toggle MRI Comparison mode
     obs_toggle_mri_compare = Observable(0)
     _lmw_observables[:obs_toggle_mri_compare] = obs_toggle_mri_compare
@@ -7650,7 +7850,17 @@ function create_metadata_window(
             return Consume(false)
         end
 
-        if event.action == Makie.Keyboard.release && event.key == Makie.Keyboard.space
+        if event.action == Makie.Keyboard.press && event.key == Makie.Keyboard.e
+            is_ctrl = (Makie.Keyboard.left_control in events(fig).keyboardstate) || (Makie.Keyboard.right_control in events(fig).keyboardstate)
+            is_alt = (Makie.Keyboard.left_alt in events(fig).keyboardstate) || (Makie.Keyboard.right_alt in events(fig).keyboardstate)
+            if !is_ctrl && !is_alt
+                put!(channel, MakieEvents.EditModeEvent())
+                return Consume(true)
+            end
+        elseif event.action == Makie.Keyboard.press && event.key == Makie.Keyboard.escape
+            put!(channel, MakieEvents.ViewModeEvent())
+            return Consume(true)
+        elseif event.action == Makie.Keyboard.release && event.key == Makie.Keyboard.space
             btn_next_unreviewed.clicks[] = btn_next_unreviewed.clicks[] + 1
             return Consume(true)
         elseif (event.action == Makie.Keyboard.press || event.action == Makie.Keyboard.repeat) && (event.key == Makie.Keyboard.up || event.key == Makie.Keyboard.down)
@@ -7691,7 +7901,7 @@ function create_metadata_window(
                     return Consume(true)
                 end
             end
-        elseif event.action == Makie.Keyboard.press && event.key == Makie.Keyboard.y
+        elseif event.action == Makie.Keyboard.press && (event.key == Makie.Keyboard.y)
             if (Makie.Keyboard.left_shift in events(fig).keyboardstate) || (Makie.Keyboard.right_shift in events(fig).keyboardstate)
                 obs_toggle_mri_compare[] = obs_toggle_mri_compare[] + 1
             else
@@ -7706,6 +7916,26 @@ function create_metadata_window(
                 obs_set_compare_mode[] = !cv_active[]
             end
             return Consume(true)
+        elseif event.action == Makie.Keyboard.press && (
+            event.key == Makie.Keyboard.f10 ||
+            (event.key == Makie.Keyboard.r && ((Makie.Keyboard.left_control in events(fig).keyboardstate) || (Makie.Keyboard.right_control in events(fig).keyboardstate)))
+        )
+            obs_open_prior_report[] = obs_open_prior_report[] + 1
+            return Consume(true)
+        elseif event.action == Makie.Keyboard.press && ((Makie.Keyboard.left_shift in events(fig).keyboardstate) || (Makie.Keyboard.right_shift in events(fig).keyboardstate))
+            if event.key == Makie.Keyboard.g
+                put!(channel, MakieEvents.CycleHeatGDTEdgeModeEvent())
+                return Consume(true)
+            elseif event.key == Makie.Keyboard.b
+                put!(channel, MakieEvents.SwitchHeatGDTEdgeModeEvent(:combined))
+                return Consume(true)
+            elseif event.key == Makie.Keyboard.t
+                put!(channel, MakieEvents.SwitchHeatGDTEdgeModeEvent(:ct_only))
+                return Consume(true)
+            elseif event.key == Makie.Keyboard.p
+                put!(channel, MakieEvents.SwitchHeatGDTEdgeModeEvent(:pet_only))
+                return Consume(true)
+            end
         end
         return Consume(false)
     end
@@ -8185,7 +8415,9 @@ function create_metadata_window(
     lbl_opac_val = Label(g[opac_r, 4], @lift(string(round($(slider_label_opacity.value), digits=2))),
         fontsize = 10, color = TXT)
     rowsize!(g, opac_r, Fixed(28)); register_fixed_row!(opac_r, 28)
+    is_syncing_label_opacity = Ref(false)
     on(slider_label_opacity.value) do val
+        is_syncing_label_opacity[] && return
         v = Float32(val)
         display_cfg["label_opacity"] = v
         next!(_display_cfg_save_subject, true)  # debounced save (500ms)
@@ -8308,7 +8540,7 @@ function create_metadata_window(
     r_ctpet_hdr = nr!()
     r_ctpet_sl  = nr!()
     (apply_ct_win, tb_ct_min, tb_ct_max, islider_ct) = build_compact_modality_block(r_ctpet_hdr, r_ctpet_sl, 1:2, "CT", "CT (HU)", -1500.0:10.0:3000.0, (-160.0f0, 240.0f0), [("Soft [-160,240]", -160.0f0, 240.0f0), ("Bone [-450,1050]", -450.0f0, 1050.0f0), ("Lung [-1350,150]", -1350.0f0, 150.0f0)])
-    (apply_pet_win, tb_pet_min, tb_pet_max, islider_pet) = build_compact_modality_block(r_ctpet_hdr, r_ctpet_sl, 3:4, "PET", "PET (SUV)", 0.1:0.1:50.0, (0.1f0, 10.0f0), [("SUV 5", 0.1f0, 5.0f0), ("SUV 10", 0.1f0, 10.0f0), ("SUV 15", 0.1f0, 15.0f0)])
+    (apply_pet_win, tb_pet_min, tb_pet_max, islider_pet) = build_compact_modality_block(r_ctpet_hdr, r_ctpet_sl, 3:4, "PET", "PET (SUV)", 0.1:0.1:100.0, (0.1f0, 10.0f0), [("SUV 5", 0.1f0, 5.0f0), ("SUV 10", 0.1f0, 10.0f0), ("SUV 15", 0.1f0, 15.0f0)])
     rowsize!(g, r_ctpet_hdr, Fixed(20)); register_fixed_row!(r_ctpet_hdr, 20)
     rowsize!(g, r_ctpet_sl,  Fixed(22)); register_fixed_row!(r_ctpet_sl,  22)
 
@@ -9318,6 +9550,7 @@ function create_metadata_window(
 
                 let q_name = q.short, menu_w = m, obs = opts_obs, tb = tb_new_opt, b_save = btn_save_opt, b_cancel = btn_cancel_opt, ar = add_r, sub = add_subgrid
                     _add_row_open = Ref(false)
+                    _suppress_opt_commit = Ref(false)
                     _custom_add_row_open[ar] = _add_row_open
 
                     function _close_add_row!()
@@ -9329,13 +9562,26 @@ function create_metadata_window(
                         tb.blockscene.visible[] = false
                         b_save.blockscene.visible[] = false
                         b_cancel.blockscene.visible[] = false
-                        tb.displayed_string[] = ""
-                        tb.stored_string[] = ""
+                        _suppress_opt_commit[] = true
+                        try
+                            try
+                                et = getfield(tb, :editor)
+                                if et !== nothing && hasproperty(et, :cursors)
+                                    et.cursors[] = [Makie.EditCursor(0)]
+                                end
+                            catch; end
+                            tb.displayed_string[] = ""
+                            tb.stored_string[] = ""
+                        finally
+                            _suppress_opt_commit[] = false
+                        end
                         tb.focused[] = false
                     end
                     _custom_add_row_closers[ar] = _close_add_row!
 
                     function _commit_new_opt!()
+                        _suppress_opt_commit[] && return
+                        !_add_row_open[] && return
                         raw_val = strip(tb.displayed_string[])
                         isempty(raw_val) && (raw_val = strip(tb.stored_string[]))
                         if !isempty(raw_val)
@@ -9380,11 +9626,14 @@ function create_metadata_window(
                         typed_prompt = menu_w.prompt[]
                         val_from_filter = startswith(typed_prompt, "Filter: ") ? strip(typed_prompt[9:end]) : ""
                         last_filter = get(_last_menu_filter_text, objectid(menu_w), "")
+                        delete!(_last_menu_filter_text, objectid(menu_w))
                         prefill = !isempty(val_from_filter) && val_from_filter != "Select..." ? val_from_filter : last_filter
                         
+                        opened_now = false
                         if !_add_row_open[]
                             _close_all_add_rows!()
                             _add_row_open[] = true
+                            opened_now = true
                             _row_fixed_heights[ar] = 28
                             delete!(_row_visibility_state, ar)
                             set_row_visible!(ar, true)
@@ -9392,11 +9641,19 @@ function create_metadata_window(
                             tb.blockscene.visible[] = true
                             b_save.blockscene.visible[] = true
                             b_cancel.blockscene.visible[] = true
-                            if !isempty(prefill)
-                                tb.displayed_string[] = prefill
-                                tb.stored_string[] = prefill
+                            _suppress_opt_commit[] = true
+                            try
+                                try
+                                    et = getfield(tb, :editor)
+                                    if et !== nothing && hasproperty(et, :cursors)
+                                        et.cursors[] = [Makie.EditCursor(0)]
+                                    end
+                                catch; end
+                                # Populate only displayed_string (NEVER stored_string, which would auto-commit & close!)
+                                tb.displayed_string[] = isempty(prefill) ? "" : String(prefill)
+                            finally
+                                _suppress_opt_commit[] = false
                             end
-                            tb.focused[] = true
                         else
                             _close_add_row!()
                         end
@@ -9409,12 +9666,16 @@ function create_metadata_window(
                             g.block_updates = true
                             _apply_scroll!(_scroll_offset_px[])
                         end
+                        if opened_now
+                            tb.focused[] = true
+                        end
                     end
 
                     on(b_save.clicks) do _
                         _commit_new_opt!()
                     end
                     on(tb.stored_string) do _
+                        (_suppress_opt_commit[] || !_add_row_open[]) && return
                         _commit_new_opt!()
                     end
                     on(b_cancel.clicks) do _
@@ -9742,7 +10003,7 @@ function create_metadata_window(
 
     # ── 1. Original / Old Radiological Report (Input JSON / Vorbefund) ───────
     orig_hdr_r = nr!()
-    btn_open_prior_win = Button(g[orig_hdr_r, 1:2], label="[V] View Prior/Original Report", buttoncolor=ACCENT, labelcolor=TXT, fontsize=10)
+    btn_open_prior_win = Button(g[orig_hdr_r, 1:2], label="[Ctrl+R / F10] View Prior Report", buttoncolor=ACCENT, labelcolor=TXT, fontsize=10)
     lang_btn_en = Button(g[orig_hdr_r, 3], label="[EN] English", buttoncolor=GRN, labelcolor=TXT, fontsize=9)
     lang_btn_de = Button(g[orig_hdr_r, 4], label="[DE] Deutsch", buttoncolor=BG_PNL, labelcolor=TXT, fontsize=9)
     rowsize!(g, orig_hdr_r, Fixed(28)); register_fixed_row!(orig_hdr_r, 28)
@@ -9891,12 +10152,25 @@ function create_metadata_window(
         end
     end
 
-    on(btn_open_prior_win.clicks) do _
+    _open_prior_report_ui! = function (; force_english::Bool=false)
+        if force_english && current_dict_lang[] != "EN"
+            current_dict_lang[] = "EN"
+            update_old_report_display!()
+        end
         tp = _MEH.current_tp_index[]
-        lang = current_dict_lang[]
+        lang = force_english ? "EN" : current_dict_lang[]
         lbl_orig_info.text[] = "Opening Prior Report Window ($lang)..."
         PRW.open_prior_report_window(tp; lang = lang)
         lbl_orig_info.text[] = "Study: $(get(_MEH.tp_labels, tp, "TP $tp")) | Prior Report Window Open ($lang)"
+    end
+
+    on(btn_open_prior_win.clicks) do _
+        _open_prior_report_ui!(force_english=false)
+    end
+
+    on(obs_open_prior_report) do n
+        n <= 0 && return
+        _open_prior_report_ui!(force_english=true)
     end
 
     on(btn_translate_orig.clicks) do _
@@ -13528,12 +13802,16 @@ function create_metadata_window(
     _lmw_observables[:btn_correct] = btn_correct
     _lmw_observables[:btn_paint] = btn_paint
     _lmw_observables[:btn_erase] = btn_erase
+    _lmw_observables[:btn_view_mode] = btn_view_mode
     _lmw_observables[:btn_revert_ai] = btn_revert_ai
     _lmw_observables[:btn_edge_both] = btn_edge_both
     _lmw_observables[:btn_edge_ct] = btn_edge_ct
     _lmw_observables[:btn_edge_pet] = btn_edge_pet
     _lmw_observables[:btn_mode_1click] = btn_mode_1click
     _lmw_observables[:btn_mode_wand] = btn_mode_wand
+    _lmw_observables[:slider_heatgdt_posthoc] = slider_heatgdt_posthoc
+    _lmw_observables[:slider_dilate] = slider_dilate
+    _lmw_observables[:lbl_dilate_val] = lbl_dilate_val
     _lmw_observables[:cb_adaptive] = cb_adaptive
     _lmw_observables[:slider_sens] = slider_sens
     _lmw_observables[:open_sec_seg!] = () -> begin
@@ -13603,6 +13881,8 @@ function create_metadata_window(
     _lmw_observables[:matches_xnat_filter] = matches_xnat_filter
     _lmw_observables[:format_xnat_subject_entry] = _format_xnat_subject_entry
     _lmw_observables[:btn_load_patient] = btn_load_patient
+    _lmw_observables[:resolve_save_xnat_target] = _resolve_save_xnat_target
+    _lmw_observables[:fetch_and_populate_subjects] = _fetch_and_populate_subjects!
     _lmw_observables[:btn_xnat_prefetch_all] = btn_xnat_prefetch_all
     _lmw_observables[:xnat_prefetch_running] = _xnat_prefetch_running
     _lmw_observables[:xnat_status_lbl] = lbl_xnat_status
@@ -13621,6 +13901,9 @@ function create_metadata_window(
     _lmw_observables[:sync_pet_gui] = (min_v, max_v) -> _sync_windowing_gui("PET", min_v, max_v)
     _lmw_observables[:tb_ct_min] = tb_ct_min
     _lmw_observables[:tb_ct_max] = tb_ct_max
+    _lmw_observables[:tb_pet_min] = tb_pet_min
+    _lmw_observables[:tb_pet_max] = tb_pet_max
+    _lmw_observables[:islider_pet] = islider_pet
     _lmw_observables[:tb_ct_soft_min] = tb_ct_soft_min
     _lmw_observables[:tb_ct_soft_max] = tb_ct_soft_max
     _lmw_observables[:tb_ct_bone_min] = tb_ct_bone_min
@@ -13638,6 +13921,12 @@ function create_metadata_window(
     _lmw_observables[:slider_brush] = slider_brush
     _lmw_observables[:slider_blend] = slider_blend
     _lmw_observables[:is_syncing_blend] = is_syncing_blend
+    _lmw_observables[:slider_label_opacity] = slider_label_opacity
+    _lmw_observables[:is_syncing_label_opacity] = is_syncing_label_opacity
+    _lmw_observables[:set_label_opacity_cfg] = (v) -> begin
+        display_cfg["label_opacity"] = Float32(v)
+        next!(_display_cfg_save_subject, true)
+    end
     _lmw_observables[:menu_m2_mode] = menu_m2_mode
     _lmw_observables[:btn_semantic_filter] = btn_semantic_filter
     _lmw_observables[:lbl_semantic_filter] = lbl_semantic_filter
@@ -13986,6 +14275,8 @@ function create_metadata_window(
             btn_paint.buttoncolor[] = BG_PNL
             btn_erase.buttoncolor[] = BG_PNL
             btn_view_mode.buttoncolor[] = BLU_BTN
+            move_lesion_active[] = false
+            btn_move_lesion.buttoncolor[] = BG_PNL
             @info "[KEYBOARD] Esc → View mode GUI updated"
         end)
     end

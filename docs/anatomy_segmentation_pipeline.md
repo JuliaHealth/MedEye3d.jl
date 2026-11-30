@@ -32,13 +32,13 @@ CT Volume (.nii.gz)
 All AI models run inside the `medeye3d-ai` Docker container on **GPU 1**:
 ```bash
 # Start the Docker worker
-bash /mnt/big/project_ssd/project_ssd/MedEye3d.jl/scripts/ai/start_docker_worker.sh
+bash scripts/ai/start_docker_worker.sh
 ```
 
 ### Environment Variables
-Stored in `/mnt/big/project_ssd/project_ssd/MedEye3d.jl/.env`:
+Stored in `.env` at the repository root (see [External Models & Tokens Guide](preprocessing/external_models_and_tokens.md#3-totalsegmentator-academic-license--setup) for how to obtain a free academic TotalSegmentator license token, and [Lymph Node Rules Integration](preprocessing/lymph_node_rules_integration.md) for the `lymph_node_rules` wrapper usage):
 ```
-TOTALSEG_LICENSE_NUMBER=aca_XHEO7L1IH2U7G7
+TOTALSEG_LICENSE_NUMBER=<YOUR_TOTALSEG_LICENSE_KEY>
 CUDA_VISIBLE_DEVICES=1
 ```
 
@@ -142,10 +142,10 @@ anatomy_out/
 
 ## How to Run
 
-### Single CT Volume (inside Docker)
+### Single CT Volume (inside Docker or Host Conda `seg`)
 ```bash
-docker exec medeye3d-ai python3 \
-    /mnt/big/project_ssd/project_ssd/lymph_node_rules/src/anatomy_segmentation/run_segmentation.py \
+/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/python \
+    /mnt/big/project_ssd/lymph_node_rules/src/anatomy_segmentation/run_segmentation.py \
     <INPUT_CT.nii.gz> \
     <OUTPUT_DIR> \
     --task all
@@ -153,15 +153,15 @@ docker exec medeye3d-ai python3 \
 
 ### Batch: All Time Points
 ```bash
-bash /mnt/big/project_ssd/project_ssd/MedEye3d.jl/scripts/ai/run_all_timepoints.sh
+bash scripts/ai/run_all_timepoints.sh
 ```
 
 This iterates over all `Fixed_CT_Volume_*.nii.gz` and `SPECT_CT_Volume_*.nii.gz` files and runs the full pipeline for each.
 
 ### Manual Step-by-Step (for debugging)
 ```bash
-CT=/mnt/big/project_ssd/project_ssd/MedEye3d.jl/data/pat_6_files/Fixed_CT_Volume_0.nii.gz
-OUT=/mnt/big/project_ssd/project_ssd/MedEye3d.jl/data/pat_6_files/anatomy_out
+CT=data/pat_6_files/Fixed_CT_Volume_0.nii.gz
+OUT=data/pat_6_files/anatomy_out
 
 # 1. Run all TotalSegmentator tasks
 docker exec medeye3d-ai python3 -c "
@@ -193,7 +193,7 @@ docker exec medeye3d-ai python3 scripts/ai/postprocess_anatomy.py $OUT
 
 # 6. Build max anatomy
 docker exec medeye3d-ai python3 \
-    /mnt/big/project_ssd/project_ssd/lymph_node_rules/src/anatomy_segmentation/build_max_anatomy.py \
+    /mnt/big/project_ssd/lymph_node_rules/src/anatomy_segmentation/build_max_anatomy.py \
     $OUT $OUT/max_anatomy.nii.gz
 ```
 
@@ -231,7 +231,7 @@ On a single NVIDIA GPU (per CT volume):
 
 ### TotalSegmentator License Error
 ```bash
-docker exec medeye3d-ai totalseg_set_license -l aca_XHEO7L1IH2U7G7 -sv
+docker exec medeye3d-ai totalseg_set_license -l <YOUR_TOTALSEG_LICENSE_KEY> -sv
 ```
 
 ### NV-Segment Crash (`all_tied_weights_keys`)

@@ -188,9 +188,10 @@ def audit_case(pat_id: str, check_dice: bool = True) -> dict:
 
         # 4. Radiological description (stored under *_PET / *_MRI dict entries or top-level)
         md = _load_json_ds(f["_meta_/metadata.json"])
-        has_desc = bool(str(md.get("EnglishDescription", "")).strip()) or any(
+        md_vals = list(md.values()) if isinstance(md, dict) else (md if isinstance(md, list) else [])
+        has_desc = (isinstance(md, dict) and bool(str(md.get("EnglishDescription", "")).strip())) or any(
             isinstance(v, dict) and bool(str(v.get("EnglishDescription", "")).strip())
-            for v in md.values()
+            for v in md_vals
         )
         if not has_desc:
             issues.append("missing_english_description")

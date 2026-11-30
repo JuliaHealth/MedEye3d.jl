@@ -53,23 +53,64 @@ CaseStatusInfo(status::Symbol) = CaseStatusInfo(status, "", "", 0, Dict{String, 
 
 # ── Helper for XNAT JSON REST requests ────────────────────────────────────────
 
-function _xnat_get_json(creds::XnatCredentials, endpoint::AbstractString; timeout::Float64=15.0)::Union{Dict{String, Any}, Nothing}
-    url = "$(creds.server_url)$(endpoint)"
-    headers = XnatAuth.get_auth_headers(creds)
-    try
-        buf = IOBuffer()
-        resp = Downloads.request(url; method="GET", headers=headers, output=buf, timeout=timeout)
-        if resp.status == 200
-            body = String(take!(buf))
-            return JSON.parse(body)
-        else
-            @debug "XNAT GET $url returned HTTP $(resp.status)"
-            return nothing
-        end
-    catch e
-        @warn "XNAT GET error on $url: $e"
-        return nothing
+const _xnat_shutting_down = Threads.Atomic{Bool}(false)
+const _active_xnat_requests = Threads.Atomic{Int}(0)
+
+function shutdown_xnat_requests!(; timeout_sec::Float64=4.0)
+    _xnat_shutting_down[] = true
+    deadline = time() + timeout_sec
+    while _active_xnat_requests[] > 0 && time() < deadline
+        sleep(0.05)
     end
+end
+
+function __init__()
+    atexit(() -> shutdown_xnat_requests!())
+end
+
+function _xnat_get_json(creds::XnatCredentials, endpoint::AbstractString; timeout::Float64=15.0, retries::Int=3)::Union{Dict{String, Any}, Nothing}
+    (_xnat_shutting_down[] || XnatAuth.is_auth_backoff_active(creds)) && return nothing
+    url = "$(creds.server_url)$(endpoint)"
+    last_err = nothing
+    refreshed_cookie = false
+    for attempt in 1:max(1, retries)
+        _xnat_shutting_down[] && return nothing
+        headers, used_cookie = XnatAuth.get_session_headers(creds)
+        dl = Downloads.Downloader(grace=0.0)
+        Threads.atomic_add!(_active_xnat_requests, 1)
+        try
+            buf = IOBuffer()
+            resp = Downloads.request(url; method="GET", headers=headers, output=buf, timeout=timeout, downloader=dl)
+            if resp.status == 200
+                body = String(take!(buf))
+                return JSON.parse(body)
+            elseif resp.status == 401
+                if used_cookie && !refreshed_cookie
+                    refreshed_cookie = true
+                    jsess = XnatAuth.ensure_jsession!(creds; force=true)
+                    jsess !== nothing && continue
+                elseif !used_cookie
+                    # Avoid triggering XNAT 20-failure account lockout when Basic credentials fail
+                    XnatAuth.clear_jsession_cache!()
+                end
+                @debug "XNAT GET $url returned HTTP 401"
+                return nothing
+            else
+                @debug "XNAT GET $url returned HTTP $(resp.status)"
+                return nothing
+            end
+        catch e
+            last_err = e
+            if e isa Downloads.RequestError && attempt < retries && !_xnat_shutting_down[]
+                sleep(0.15 * attempt)
+                continue
+            end
+        finally
+            Threads.atomic_sub!(_active_xnat_requests, 1)
+        end
+    end
+    !_xnat_shutting_down[] && @warn "XNAT GET error on $url: $last_err"
+    return nothing
 end
 
 """
@@ -455,9 +496,14 @@ function fetch_project_case_statuses(
     out = Dict{String, CaseStatusInfo}()
     isempty(subjects) && return out
     p = resolve_project_id(project_id)
-    pairs = asyncmap(subjects; ntasks=8) do s
+    # Acquire a single shared JSESSIONID before querying all subjects so XNAT Tomcat
+    # reuses 1 session instead of opening 130+ sessions concurrently.
+    XnatAuth.ensure_jsession!(creds)
+    XnatAuth.is_auth_backoff_active(creds) && return out
+    pairs = asyncmap(subjects; ntasks=2) do s
         info = try
-            get_case_status(creds, p, s; include_file_users=include_file_users, resolve_subject=false)
+            (_xnat_shutting_down[] || XnatAuth.is_auth_backoff_active(creds)) ? CaseStatusInfo(:RAW) :
+                get_case_status(creds, p, s; include_file_users=include_file_users, resolve_subject=false)
         catch
             CaseStatusInfo(:RAW)
         end
@@ -540,30 +586,83 @@ function upload_file(
     creds::XnatCredentials,
     remote_url_or_endpoint::AbstractString,
     local_src::AbstractString;
-    content_type::AbstractString="application/octet-stream"
+    content_type::AbstractString="application/octet-stream",
+    progress_cb::Union{Function, Nothing}=nothing,
+    timeout::Float64=7200.0
 )::Bool
     src_path = String(local_src)
     !isfile(src_path) && return false
+    file_sz = Int64(filesize(src_path))
     full_url = startswith(remote_url_or_endpoint, "http") ? String(remote_url_or_endpoint) : "$(creds.server_url)$(remote_url_or_endpoint)"
     # Ensure inbody=true for XNAT REST API payload upload
     if !occursin("inbody=true", full_url)
         sep = occursin('?', full_url) ? "&" : "?"
         full_url = full_url * sep * "inbody=true"
     end
-    headers = [
-        XnatAuth.get_auth_headers(creds)...,
-        "Content-Type" => String(content_type)
-    ]
-    try
-        open(src_path, "r") do in_io
-            buf = IOBuffer()
-            resp = Downloads.request(full_url; method="PUT", headers=headers, input=in_io, output=buf, timeout=1800.0)
-            return resp.status in (200, 201)
+    for attempt in 1:2
+        sess_headers, used_cookie = XnatAuth.get_session_headers(creds)
+        headers = [
+            sess_headers...,
+            "Content-Type" => String(content_type),
+            "Content-Length" => string(file_sz),
+            "Expect" => ""
+        ]
+        dl = Downloads.Downloader(grace=0.0)
+        last_cb_t = Ref(0.0)
+        prog_fn = progress_cb === nothing ? nothing : (dl_tot::Int, dl_now::Int, ul_tot::Int, ul_now::Int) -> begin
+            now_t = time()
+            tot_val = ul_tot > 0 ? Int64(ul_tot) : file_sz
+            if now_t - last_cb_t[] >= 0.5 || (tot_val > 0 && ul_now >= tot_val)
+                last_cb_t[] = now_t
+                try; progress_cb(Int64(ul_now), tot_val); catch; end
+            end
         end
-    catch e
-        @warn "Upload failed to $full_url: $e"
-        return false
+        try
+            status = open(src_path, "r") do in_io
+                buf = IOBuffer()
+                resp = Downloads.request(full_url; method="PUT", headers=headers, input=in_io, output=buf, timeout=timeout, progress=prog_fn, downloader=dl)
+                Int(resp.status)
+            end
+            if status in (200, 201)
+                if progress_cb !== nothing
+                    try; progress_cb(file_sz, file_sz); catch; end
+                end
+                return true
+            elseif status == 401 && used_cookie && attempt == 1
+                XnatAuth.ensure_jsession!(creds; force=true) !== nothing && continue
+            end
+            break
+        catch e
+            @warn "Downloads.request upload failed to $full_url: $e; trying curl fallback..."
+            break
+        end
     end
+    # Streaming curl -T fallback for multi-GB uploads if Downloads.request hits RequestError
+    curl_exe = Sys.which("curl")
+    if curl_exe !== nothing
+        try
+            sess_headers, used_cookie = XnatAuth.get_session_headers(creds)
+            auth_args = used_cookie ?
+                String["-H", "$(sess_headers[1].first): $(sess_headers[1].second)"] :
+                String["-u", "$(creds.alias):$(creds.secret)"]
+            cmd = Cmd(vcat(
+                [curl_exe, "-k", "-s", "-o", "/dev/null", "-w", "%{http_code}"],
+                auth_args,
+                ["-H", "Expect:", "-H", "Content-Type: $(content_type)", "--connect-timeout", "60", "--speed-time", "120", "--speed-limit", "100", "-T", src_path, full_url]
+            ))
+            code_str = strip(read(cmd, String))
+            if code_str in ("200", "201")
+                if progress_cb !== nothing
+                    try; progress_cb(file_sz, file_sz); catch; end
+                end
+                return true
+            end
+            return false
+        catch e2
+            @warn "Curl streaming upload failed to $full_url: $e2"
+        end
+    end
+    return false
 end
 
 """
@@ -581,10 +680,10 @@ function ensure_subject_resource(creds::XnatCredentials, project_id::AbstractStr
     end
 
     res_url = "$(creds.server_url)/data/projects/$p/subjects/$s/resources/$r"
-    headers = XnatAuth.get_auth_headers(creds)
+    headers, _ = XnatAuth.get_session_headers(creds)
     try
         buf = IOBuffer()
-        resp = Downloads.request(res_url; method="PUT", headers=headers, output=buf, timeout=10.0)
+        resp = Downloads.request(res_url; method="PUT", headers=headers, output=buf, timeout=10.0, downloader=Downloads.Downloader(grace=0.0))
         return resp.status in (200, 201)
     catch e
         @warn "Error ensuring resource $r for $p/$s: $e"
@@ -955,7 +1054,8 @@ function _upload_to_medeye3d_resource(
     project_id::AbstractString,
     subject_id::AbstractString,
     local_h5::AbstractString,
-    subject_remote_fname::AbstractString
+    subject_remote_fname::AbstractString;
+    progress_cb::Union{Function, Nothing}=nothing
 )::Bool
     h5_path = String(local_h5)
     !isfile(h5_path) && return false
@@ -965,7 +1065,7 @@ function _upload_to_medeye3d_resource(
     # 1. Try subject-level resource
     if ensure_subject_resource(creds, p, s, "MEDEYE3D")
         remote_url = "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$(subject_remote_fname)?overwrite=true&inbody=true"
-        if upload_file(creds, remote_url, h5_path)
+        if upload_file(creds, remote_url, h5_path; progress_cb=progress_cb)
             return true
         end
     end
@@ -977,14 +1077,14 @@ function _upload_to_medeye3d_resource(
     if target_exp !== nothing
         exp_id = get(target_exp, "ID", "")
         res_url = "$(creds.server_url)/data/experiments/$exp_id/resources/MEDEYE3D"
-        headers = XnatAuth.get_auth_headers(creds)
+        headers, _ = XnatAuth.get_session_headers(creds)
         try
-            Downloads.request(res_url; method="PUT", headers=headers, timeout=10.0)
+            Downloads.request(res_url; method="PUT", headers=headers, timeout=10.0, downloader=Downloads.Downloader(grace=0.0))
         catch; end
 
         fname = basename(h5_path)
         remote_url = "/data/experiments/$exp_id/resources/MEDEYE3D/files/$(fname)?overwrite=true&inbody=true"
-        return upload_file(creds, remote_url, h5_path)
+        return upload_file(creds, remote_url, h5_path; progress_cb=progress_cb)
     end
 
     @warn "Cannot access or create MEDEYE3D resource on remote XNAT for $p/$s. Remote upload skipped."
@@ -992,7 +1092,7 @@ function _upload_to_medeye3d_resource(
 end
 
 """
-    upload_preprocessed_hdf5(creds::XnatCredentials, project_id, subject_id, local_h5) -> Bool
+    upload_preprocessed_hdf5(creds::XnatCredentials, project_id, subject_id, local_h5; progress_cb=nothing) -> Bool
 
 Uploads preprocessed HDF5 to `/data/projects/{proj}/subjects/{subj}/resources/MEDEYE3D/files/{subj}_preprocessed.h5?overwrite=true`,
 or falls back to matching imaging session experiment resource if subject-level resource creation is disallowed.
@@ -1001,15 +1101,25 @@ function upload_preprocessed_hdf5(
     creds::XnatCredentials,
     project_id::AbstractString,
     subject_id::AbstractString,
-    local_h5::AbstractString
+    local_h5::AbstractString;
+    progress_cb::Union{Function, Nothing}=nothing
 )::Bool
     p = resolve_project_id(project_id)
     s = resolve_subject_label(creds, p, subject_id)
-    return _upload_to_medeye3d_resource(creds, p, s, local_h5, "$(s)_preprocessed.h5")
+    ok = _upload_to_medeye3d_resource(creds, p, s, local_h5, "$(s)_preprocessed.h5"; progress_cb=progress_cb)
+    if ok && isfile(local_h5)
+        dig = _compute_local_md5(local_h5)
+        !isempty(dig) && _write_local_xnat_meta(
+            local_h5,
+            dig;
+            last_modified=Dates.format(Dates.now(Dates.UTC), dateformat"yyyy-mm-dd\THH:MM:SS")
+        )
+    end
+    return ok
 end
 
 """
-    upload_lesion_edits_hdf5(creds::XnatCredentials, project_id, subject_id, local_edits_h5) -> Bool
+    upload_lesion_edits_hdf5(creds::XnatCredentials, project_id, subject_id, local_edits_h5; progress_cb=nothing) -> Bool
 
 Uploads the separate lesion-editing HDF5 (`lesion_edits.h5`) to XNAT `MEDEYE3D` resource as `{subj}_lesion_edits.h5`.
 """
@@ -1017,11 +1127,12 @@ function upload_lesion_edits_hdf5(
     creds::XnatCredentials,
     project_id::AbstractString,
     subject_id::AbstractString,
-    local_edits_h5::AbstractString
+    local_edits_h5::AbstractString;
+    progress_cb::Union{Function, Nothing}=nothing
 )::Bool
     p = resolve_project_id(project_id)
     s = resolve_subject_label(creds, p, subject_id)
-    return _upload_to_medeye3d_resource(creds, p, s, local_edits_h5, "$(s)_lesion_edits.h5")
+    return _upload_to_medeye3d_resource(creds, p, s, local_edits_h5, "$(s)_lesion_edits.h5"; progress_cb=progress_cb)
 end
 
 """

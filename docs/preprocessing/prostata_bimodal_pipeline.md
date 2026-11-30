@@ -90,7 +90,7 @@ Verified layout (observed on `Pat1/preprocessed_volumes.h5`):
 ### Automated Verification Commands
 ```bash
 # 1. Python preprocessing invariant unit tests
-/mnt/big/project_ssd/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/python \
+/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/python \
   /workspaces/MedEye3d.jl/test/test_preprocessing_invariants.py
 
 # 2. Full cohort HDF5 invariant audit (+ optional --check-xnat)

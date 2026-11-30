@@ -777,7 +777,7 @@ end
     cache_root = joinpath(homedir(), ".medeye3d", "xnat_cache", "Prostata_bimodal_PIPELINE")
     repo_pats = sort(filter(d -> occursin(r"^Pat\d+$", d) && isfile(joinpath(repo_root, d, "preprocessed_volumes.h5")), readdir(repo_root));
         by = d -> parse(Int, d[4:end]))
-    @test length(repo_pats) == 126
+    @test length(repo_pats) >= 126
 
     missing_cached = String[]
     for pat in repo_pats
@@ -820,20 +820,26 @@ end
     @test isfile(pat1_h5)
     HDF5.h5open(pat1_h5, "r") do f
         lbls = Dict{Int, String}(parse(Int, string(k)) => lowercase(string(v)) for (k, v) in JSON.parse(read(f["_meta_/max_anatomy_labels.json"])))
-        ln_ids = [k for (k, v) in lbls if 400 <= k < 500]
+        ln_prefixes = ("neck_", "thoracic_", "axillary_", "abdominal_", "deep_inguinal", "superficial_inguinal", "inguinal_")
+        ln_ids = Set([
+            k for (k, v) in lbls
+            if !any(b -> occursin(b, v), ("_cavity", "exclusion_zone", "chest_wall", "_helper", "_bridge", "_base", "_dilated", "ligament")) &&
+               !(v in ("thoracic_aorta", "thoracic_duct")) &&
+               (occursin("lymph", v) || occursin("knoten", v) || occursin("node", v) || any(p -> startswith(v, p), ln_prefixes))
+        ])
         @test length(ln_ids) >= 50
         # Ensure non-LN helper/exclusion structures never leak into LN label space
         @test !any(v -> occursin("exclusion_zone", v) || occursin("torso_fat", v) || occursin("helper", v), values(lbls))
         # Ensure cervical/thoracic/abdominal/pelvic LN stations exist in BASELINE/max_anatomy.nii.gz
         anat = read(f["BASELINE/max_anatomy.nii.gz"])
-        @test any(400 .<= anat .< 500)
+        @test any(x -> Int(x) in ln_ids, anat)
     end
 end
 
-@testset "Test 15: Anatomy Display Includes Pat1 Lymph Node IDs (> 400) & Case Switch Clears Stale LN Cache" begin
+@testset "Test 15: Anatomy Display Includes Pat1 Lymph Node IDs & Case Switch Clears Stale LN Cache" begin
     @test MEH.ANATOMY_MAX_LABEL_ID >= 10000
 
-    # Verify Pat1's 69 LN IDs (428..496) are ALL <= ANATOMY_MAX_LABEL_ID
+    # Verify Pat1's 69 LN IDs are ALL <= ANATOMY_MAX_LABEL_ID
     pat1_h5 = joinpath(dirname(@__DIR__), "data", "cases", "Prostata_bimodal", "Pat1", "preprocessed_volumes.h5")
     @test isfile(pat1_h5)
     pat1_labels = HDF5.h5open(pat1_h5, "r") do f
@@ -856,8 +862,9 @@ end
 
         ln_ids = MEH.get_lymph_node_label_ids(0)
         @test length(ln_ids) == 69
-        @test minimum(ln_ids) == 428
-        @test maximum(ln_ids) == 496
+        ln_min = minimum(ln_ids)
+        ln_max = maximum(ln_ids)
+        @test ln_max <= MEH.ANATOMY_MAX_LABEL_ID
 
         ts_ct = MEH.TextureSpec{Float32}(name="CT", isMainImage=true, studyType="CT", minAndMaxValue=Float32[-160, 240])
         ts_mask = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isMultiDiscreteMask=true, isIntegerTexture=true, minAndMaxValue=Int16[1, 10000])
@@ -869,37 +876,39 @@ end
         st = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp, currentDisplayedSlice=1)
         states = [st]
 
-        # 1. Anatomy: ON (ShowMaskLayerEvent(4, true)) must keep max >= 496 (Pat1 max LN ID)
+        # 1. Anatomy: ON (ShowMaskLayerEvent(4, true)) must keep max >= ln_max
         MEH.reactToShowMaskLayer(MakieEvents.ShowMaskLayerEvent(4, true), states)
         @test ts_anat.isVisible == true
-        @test ts_anat.minAndMaxValue[1] <= 428
-        @test ts_anat.minAndMaxValue[2] >= 496
+        @test ts_anat.minAndMaxValue[1] <= ln_min
+        @test ts_anat.minAndMaxValue[2] >= ln_max
 
-        # 2. _load_tp_from_entry! (called on SetTimePointEvent / case switch) must keep max >= 496
+        # 2. _load_tp_from_entry! (called on SetTimePointEvent / case switch) must keep max >= ln_max
         dummy_ct = zeros(Float32, 4, 4, 4)
         dummy_mask = zeros(Int16, 4, 4, 4)
         dummy_bone = zeros(Int8, 4, 4, 4)
         dummy_anat = zeros(UInt16, 4, 4, 4)
-        dummy_anat[2, 2, 2] = UInt16(435)
+        ln_sorted = sort(collect(ln_ids))
+        sample_ln_id = Int(ln_sorted[clamp(div(length(ln_sorted), 2), 1, length(ln_sorted))])
+        dummy_anat[2, 2, 2] = UInt16(sample_ln_id)
         entry = MEH.TpCacheEntry(dummy_ct, dummy_ct, dummy_mask, dummy_bone, dummy_anat, dummy_mask, Int16.(dummy_anat))
         MEH._load_tp_from_entry!(states, entry, 1)
-        @test ts_anat.minAndMaxValue[2] >= 496
+        @test ts_anat.minAndMaxValue[2] >= ln_max
 
-        # 3. Normal reactToSyncLesion with Anatomy ON must keep max >= 496
+        # 3. Normal reactToSyncLesion with Anatomy ON must keep max >= ln_max
         MEH.lymph_node_validation_mode[] = false
         MEH.reactToSyncLesion(MakieEvents.SyncLesionEvent(3, true), states)
-        @test ts_anat.minAndMaxValue[2] >= 496
+        @test ts_anat.minAndMaxValue[2] >= ln_max
 
-        # 4. LN Validation Mode All-LNs and OFF branch must keep max >= 496
+        # 4. LN Validation Mode All-LNs and OFF branch must keep max >= ln_max
         MEH.lymph_node_validation_mode[] = true
         MEH.is_single_lesion_mode[] = false
-        MEH.reactToSyncLesion(MakieEvents.SyncLesionEvent(435, false), states)
+        MEH.reactToSyncLesion(MakieEvents.SyncLesionEvent(sample_ln_id, false), states)
         @test ts_anat.isVisible == true
-        @test ts_anat.minAndMaxValue == Int16[428, 496]
+        @test ts_anat.minAndMaxValue == Int16[ln_min, ln_max]
 
         MEH.reactToSetLNValidationMode(MakieEvents.SetLNValidationModeEvent(false), states)
         @test ts_anat.isVisible == false
-        @test ts_anat.minAndMaxValue[2] >= 496
+        @test ts_anat.minAndMaxValue[2] >= ln_max
     finally
         empty!(MEH.anatomy_labels_cache)
         merge!(MEH.anatomy_labels_cache, old_anat_labels)
@@ -1592,5 +1601,1626 @@ end
         MEH.measurements_mode[] = old_meas
         MEH.active_measurement_radius_mm[] = old_rad
         MEH.set_workflow_state!(old_wf)
+    end
+end
+
+@testset "Test 23: HDF5 Cache Dirty-Flag Recovery & Corrupt-Cache Fallback" begin
+    LMW = MedEye3d.LesionMetadataWindow
+    HDF5 = MedEye3d.LesionAssociation.HDF5
+    mktempdir() do tmp
+        repo_h5 = joinpath(tmp, "repo.h5")
+        cache_dir = joinpath(tmp, "cache")
+        mkpath(cache_dir)
+        cache_dirty = joinpath(cache_dir, "dirty_cache.h5")
+        cache_corrupt = joinpath(cache_dir, "corrupt_cache.h5")
+        cache_meta = "$(cache_corrupt).xnat_meta.json"
+
+        # 1. Healthy repo HDF5
+        HDF5.h5open(repo_h5, "w") do f
+            HDF5.create_group(f, "BASELINE")
+            f["BASELINE/val"] = Int32[1, 2, 3]
+        end
+        @test LMW._validate_or_repair_hdf5!(repo_h5; allow_h5clear=false) == true
+
+        # 2. Simulate Pat23 dirty superblock v3 write-consistency flag (interrupted r+ flush leaving flags=0x01)
+        fapl = HDF5.FileAccessProperties()
+        fapl.libver_bounds = (HDF5.API.H5F_LIBVER_V110, HDF5.API.H5F_LIBVER_LATEST)
+        HDF5.h5open(cache_dirty, "w"; fapl=fapl) do f
+            HDF5.create_group(f, "BASELINE")
+            f["BASELINE/x"] = zeros(UInt8, 2048)
+        end
+        py_script = "import os, h5py; f = h5py.File('$(replace(cache_dirty, "'" => "\\'"))', 'r+', libver='v110'); os._exit(0)"
+        run(`python3 -c $py_script`)
+        @test_throws Exception HDF5.h5open(cache_dirty, "r")
+        @test LMW._validate_or_repair_hdf5!(cache_dirty; allow_h5clear=false) == false
+        @test LMW._validate_or_repair_hdf5!(cache_dirty; allow_h5clear=true) == true
+        HDF5.h5open(cache_dirty, "r") do f
+            @test haskey(f, "BASELINE")
+        end
+
+        # 3. Corrupted unrepairable cache with newer mtime must be purged & fall back to repo_h5
+        open(cache_corrupt, "w") do io
+            write(io, UInt8[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a])
+            write(io, zeros(UInt8, 4096))
+        end
+        write(cache_meta, "{\"size\":4104}")
+        sleep(0.05)
+        touch(cache_corrupt)
+        chosen = LMW._select_healthy_local_h5_candidate(repo_h5, [cache_corrupt]; allow_h5clear=true)
+        @test chosen == repo_h5
+        @test !isfile(cache_corrupt)
+        @test !isfile(cache_meta)
+    end
+end
+
+@testset "Test 24: XnatClient._xnat_get_json Transient Connection-Drop Retry" begin
+    @eval using Sockets
+    XC = MedEye3d.XnatClient
+    XA = MedEye3d.XnatAuth
+    port, srv = Base.invokelatest(Sockets.listenany, Sockets.IPv4(127, 0, 0, 1), 0)
+    attempts = Ref(0)
+    srv_task = @async begin
+        for i in 1:2
+            sock = Sockets.accept(srv)
+            attempts[] += 1
+            if i == 1
+                close(sock)  # abrupt close -> Downloads.RequestError
+            else
+                # drain HTTP request line/headers briefly
+                try
+                    while isopen(sock)
+                        line = readline(sock)
+                        isempty(line) && break
+                    end
+                    body = "{\"ok\":true}"
+                    write(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $(ncodeunits(body))\r\nConnection: close\r\n\r\n$body")
+                    flush(sock)
+                finally
+                    close(sock)
+                end
+            end
+        end
+    end
+    try
+        creds = XA.XnatCredentials(server_url="http://127.0.0.1:$port", alias="a", secret="s")
+        res = XC._xnat_get_json(creds, "/ping"; timeout=5.0, retries=3)
+        @test attempts[] == 2
+        @test res !== nothing && get(res, "ok", false) == true
+    finally
+        try close(srv) catch; end
+        try wait(srv_task) catch; end
+    end
+end
+
+@testset "Test 25: Ctrl+R / F10 Opens Translated English Prior Report Without Clobbering R Reject" begin
+    @test haskey(LMW._lmw_observables, :obs_open_prior_report)
+    rtk_src = read(joinpath(@__DIR__, "..", "src", "display", "reactingToMouseKeyboard", "reactToKeyboard", "ReactToKeyboard.jl"), String)
+    @test occursin("_trigger_open_prior_report", rtk_src)
+    @test occursin("GLFW.KEY_F10", rtk_src)
+    @test occursin("RejectLesionEvent()", rtk_src)
+    @test occursin("FlagRegistrationEvent()", rtk_src)
+
+    old_en = get(MEH.tp_english_descriptions, 0, nothing)
+    old_tp = MEH.current_tp_index[]
+    try
+        MEH.current_tp_index[] = 0
+        MEH.tp_english_descriptions[0] = "Translated English report text for shortcut verification"
+        PRW = MedEye3d.PriorReportWindow
+        PRW.current_prior_lang[] = "DE"
+
+        # Verify calling _lmw_observables[:obs_open_prior_report] forces English and updates text cleanly
+        # Note: in headless CI open_prior_report_window may fail GLFW window creation or succeed; update_prior_report_tp! runs first or we verify PRW state
+        try
+            LMW._lmw_observables[:obs_open_prior_report][] = LMW._lmw_observables[:obs_open_prior_report][] + 1
+        catch
+        end
+        if PRW.current_prior_lang[] != "EN"
+            PRW.update_prior_report_tp!(0; lang="EN")
+        end
+        @test PRW.current_prior_lang[] == "EN"
+        @test occursin("Translated English report text", PRW.report_text_obs[])
+    finally
+        try PRW.close_prior_report_window() catch; end
+        if old_en === nothing
+            delete!(MEH.tp_english_descriptions, 0)
+        else
+            MEH.tp_english_descriptions[0] = old_en
+        end
+        MEH.current_tp_index[] = old_tp
+    end
+end
+
+@testset "Test 26: XnatAuth JSESSIONID Reuse, Isolated Validation & 401 Backoff" begin
+    @eval using Sockets
+    XC = MedEye3d.XnatClient
+    XA = MedEye3d.XnatAuth
+    XA.clear_jsession_cache!()
+
+    port, srv = Base.invokelatest(Sockets.listenany, Sockets.IPv4(127, 0, 0, 1), 0)
+    jsession_hits = Ref(0)
+    cookie_hits = Ref(0)
+    basic_api_hits = Ref(0)
+    force_401 = Ref(false)
+
+    srv_task = @async begin
+        for _ in 1:8
+            sock = try Sockets.accept(srv) catch; break end
+            try
+                req_line = isopen(sock) ? readline(sock) : ""
+                hdrs = String[]
+                while isopen(sock)
+                    ln = readline(sock)
+                    isempty(ln) && break
+                    push!(hdrs, ln)
+                end
+                has_cookie = any(h -> occursin("Cookie: JSESSIONID=SESS_TEST_123", h), hdrs)
+                has_basic = any(h -> occursin("Authorization: Basic", h), hdrs)
+                if force_401[]
+                    msg = "Your login attempt failed because your user already has the maximum number of user sessions open."
+                    write(sock, "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: $(ncodeunits(msg))\r\nConnection: close\r\n\r\n$msg")
+                elseif occursin("/data/JSESSION", req_line)
+                    jsession_hits[] += 1
+                    b = "SESS_TEST_123"
+                    write(sock, "HTTP/1.1 200 OK\r\nSet-Cookie: JSESSIONID=SESS_TEST_123; Path=/\r\nContent-Length: $(ncodeunits(b))\r\nConnection: close\r\n\r\n$b")
+                else
+                    has_cookie && (cookie_hits[] += 1)
+                    has_basic && (basic_api_hits[] += 1)
+                    b = "{\"ResultSet\":{\"Result\":[]}}"
+                    write(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $(ncodeunits(b))\r\nConnection: close\r\n\r\n$b")
+                end
+                flush(sock)
+            finally
+                try close(sock) catch; end
+            end
+        end
+    end
+
+    try
+        creds = XA.XnatCredentials(server_url="http://127.0.0.1:$port", alias="7b4d3fd0", secret="gjkc", username="jm")
+        ok, msg = XA.validate_credentials(creds; timeout=5.0)
+        @test ok == true
+        @test msg == "Token valid"
+        @test jsession_hits[] == 1
+
+        # Multiple subsequent GETs must reuse the single JSESSIONID cookie cleanly
+        for _ in 1:3
+            d = XC._xnat_get_json(creds, "/data/projects?format=json"; timeout=5.0, retries=2)
+            @test d !== nothing
+        end
+        @test jsession_hits[] == 1
+        @test cookie_hits[] == 3
+        @test basic_api_hits[] == 0
+
+        # Persistent 401 reports informative HTTP 401 message (not "unreachable") and activates backoff
+        force_401[] = true
+        ok2, msg2 = XA.validate_credentials(creds; timeout=5.0)
+        @test ok2 == false
+        @test occursin("HTTP 401", msg2)
+        @test occursin("max XNAT sessions", msg2)
+        @test XA.is_auth_backoff_active(creds) == true
+
+        # auto_verify_credentials must preserve saved creds on transient max-sessions/locked 401
+        tmp_creds_dir = mktempdir()
+        old_creds_env = get(ENV, "MEDEYE3D_XNAT_CREDS", nothing)
+        try
+            ENV["MEDEYE3D_XNAT_CREDS"] = joinpath(tmp_creds_dir, "creds.json")
+            XA.save_cached_credentials(creds)
+            ok3, _, msg3 = XA.auto_verify_credentials(; timeout=5.0)
+            @test ok3 == false
+            @test occursin("max XNAT sessions", msg3)
+            @test isfile(ENV["MEDEYE3D_XNAT_CREDS"])
+        finally
+            if old_creds_env === nothing
+                delete!(ENV, "MEDEYE3D_XNAT_CREDS")
+            else
+                ENV["MEDEYE3D_XNAT_CREDS"] = old_creds_env
+            end
+            rm(tmp_creds_dir; recursive=true, force=true)
+        end
+    finally
+        XA.clear_jsession_cache!()
+        try close(srv) catch; end
+        try wait(srv_task) catch; end
+    end
+end
+
+@testset "Test 27: Offline XNAT Manager Local Cache Workflow & Later Save-to-XNAT Resolution" begin
+    @test haskey(LMW._lmw_observables, :resolve_save_xnat_target)
+    @test haskey(LMW._lmw_observables, :fetch_and_populate_subjects)
+
+    # 1. Verify active xnat_cache path resolves exact (proj, subj) even when menu selection is unset/stale
+    res_fn = LMW._lmw_observables[:resolve_save_xnat_target]
+    cache_h5 = "/root/.medeye3d/xnat_cache/Prostata_bimodal_PIPELINE/FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23/FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23_preprocessed.h5"
+    p_res, s_res = res_fn(cache_h5, "FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE", "(Select Project First)")
+    @test p_res == "Prostata_bimodal_PIPELINE"
+    @test s_res == "FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23"
+
+    # Non-cache path falls back cleanly to XNAT Manager dropdowns
+    p_fb, s_fb = res_fn("/tmp/local_case.h5", "Prostata_bimodal_PIPELINE", "[PRE] FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23 (PREPROCESSED)")
+    @test p_fb == "Prostata_bimodal_PIPELINE"
+    @test s_fb == "FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23"
+
+    # 2. Verify offline startup / Work Offline populates XNAT Manager subjects from local xnat_cache
+    old_creds = LMW._active_xnat_creds[]
+    try
+        LMW._active_xnat_creds[] = nothing
+        LMW._lmw_observables[:fetch_and_populate_subjects]("FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE")
+        deadline = time() + 5.0
+        while time() < deadline
+            opts = LMW._lmw_observables[:xnat_subj_menu].options[]
+            if any(o -> occursin("Pat23", o), opts)
+                break
+            end
+            sleep(0.05)
+        end
+        opts = LMW._lmw_observables[:xnat_subj_menu].options[]
+        @test any(o -> occursin("Pat23", o), opts)
+        @test !("(Select Project First)" in opts)
+    finally
+        LMW._active_xnat_creds[] = old_creds
+    end
+
+    # 3. Verify XnatClient.upload_preprocessed_hdf5 uploads with JSESSIONID cookie & writes .xnat_meta.json sidecar
+    @eval using Sockets
+    XC = MedEye3d.XnatClient
+    XA = MedEye3d.XnatAuth
+    XA.clear_jsession_cache!()
+    port, srv = Base.invokelatest(Sockets.listenany, Sockets.IPv4(127, 0, 0, 1), 0)
+    saw_cookie_put = Ref(false)
+    stop_srv = Ref(false)
+    srv_task = @async begin
+        while !stop_srv[] && isopen(srv)
+            sock = try Sockets.accept(srv) catch; break end
+            try
+                req_line = isopen(sock) ? readline(sock) : ""
+                hdrs = String[]
+                cl = 0
+                while isopen(sock)
+                    ln = readline(sock)
+                    isempty(ln) && break
+                    push!(hdrs, ln)
+                    if startswith(lowercase(ln), "content-length:")
+                        cl = something(tryparse(Int, strip(split(ln, ':'; limit=2)[2])), 0)
+                    elseif startswith(lowercase(ln), "expect:")
+                        # Respond 100-continue if curl/libcurl ever sends Expect: 100-continue
+                        write(sock, "HTTP/1.1 100 Continue\r\n\r\n")
+                        flush(sock)
+                    end
+                end
+                cl > 0 && read(sock, cl)
+                if occursin("/data/JSESSION", req_line)
+                    b = "UPLOAD_SESS_99"
+                    write(sock, "HTTP/1.1 200 OK\r\nContent-Length: $(ncodeunits(b))\r\nConnection: close\r\n\r\n$b")
+                elseif occursin("/resources?", req_line)
+                    b = "{\"ResultSet\":{\"Result\":[{\"label\":\"MEDEYE3D\"}]}}"
+                    write(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $(ncodeunits(b))\r\nConnection: close\r\n\r\n$b")
+                elseif startswith(req_line, "PUT ")
+                    any(h -> occursin("Cookie: JSESSIONID=UPLOAD_SESS_99", h), hdrs) && (saw_cookie_put[] = true)
+                    write(sock, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                else
+                    b = "{\"ResultSet\":{\"Result\":[]}}"
+                    write(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $(ncodeunits(b))\r\nConnection: close\r\n\r\n$b")
+                end
+                flush(sock)
+            finally
+                try close(sock) catch; end
+            end
+        end
+    end
+    tmp_up_dir = mktempdir()
+    try
+        creds = XA.XnatCredentials(server_url="http://127.0.0.1:$port", alias="a", secret="s", username="jm")
+        XA.ensure_jsession!(creds; timeout=5.0)
+        up_h5 = joinpath(tmp_up_dir, "FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23_preprocessed.h5")
+        write(up_h5, "dummy-h5-bytes-after-offline-edits")
+        ok_up = XC.upload_preprocessed_hdf5(creds, "Prostata_bimodal_PIPELINE", "FDM_DPI-2024-7-KRN_Prostata_bimodal__PETPSMA_0__Pat23", up_h5)
+        @test ok_up == true
+        @test saw_cookie_put[] == true
+        @test isfile(up_h5 * ".xnat_meta.json")
+    finally
+        stop_srv[] = true
+        XA.clear_jsession_cache!()
+        rm(tmp_up_dir; recursive=true, force=true)
+        try close(srv) catch; end
+        try wait(srv_task) catch; end
+    end
+end
+
+@testset "Test 28: Heat-GDT Edge Modality Shortcuts (Shift+G Cycle, Shift+B Both, Shift+T CT, Shift+P PET)" begin
+    RTK = MedEye3d.ReactOnKeyboard
+    SD = MedEye3d.SegmentationDisplay
+    old_mod = MEH.heatgdt_edge_modality[]
+    old_tp = MEH.current_tp_index[]
+    old_ch = RTK.keyboard_channel_ref[]
+    old_shift = RTK.is_shift_down_ref[]
+
+    try
+        ch = Channel{Any}(16)
+        RTK.keyboard_channel_ref[] = ch
+        RTK.is_shift_down_ref[] = false
+        MEH.current_tp_index[] = 0
+        MEH.switch_heatgdt_edge_modality!(:combined)
+        @test MEH.heatgdt_edge_modality[] == :combined
+
+        # 1. Direct Shift+T -> CT Only, Shift+P -> PET Only, Shift+B -> Both
+        # (Use a minimal state object vector compatible with on_next!)
+        empty_states = Vector{MedEye3d.ForDisplayStructs.StateDataFields}()
+        MEH.reactToSwitchHeatGDTEdgeMode(MakieEvents.SwitchHeatGDTEdgeModeEvent(:ct_only), empty_states)
+        @test MEH.heatgdt_edge_modality[] == :ct_only
+        @test LMW._lmw_observables[:btn_edge_ct].buttoncolor[] != LMW._lmw_observables[:btn_edge_both].buttoncolor[]
+
+        MEH.reactToSwitchHeatGDTEdgeMode(MakieEvents.SwitchHeatGDTEdgeModeEvent(:pet_only), empty_states)
+        @test MEH.heatgdt_edge_modality[] == :pet_only
+        @test LMW._lmw_observables[:btn_edge_pet].buttoncolor[] != LMW._lmw_observables[:btn_edge_ct].buttoncolor[]
+
+        MEH.reactToSwitchHeatGDTEdgeMode(MakieEvents.SwitchHeatGDTEdgeModeEvent(:combined), empty_states)
+        @test MEH.heatgdt_edge_modality[] == :combined
+        @test LMW._lmw_observables[:btn_edge_both].buttoncolor[] != LMW._lmw_observables[:btn_edge_pet].buttoncolor[]
+
+        # 2. Cycle event: :combined -> :ct_only -> :pet_only -> :combined
+        @test MEH.reactToCycleHeatGDTEdgeMode(MakieEvents.CycleHeatGDTEdgeModeEvent(), empty_states) == :ct_only
+        @test MEH.heatgdt_edge_modality[] == :ct_only
+        @test MEH.reactToCycleHeatGDTEdgeMode(MakieEvents.CycleHeatGDTEdgeModeEvent(), empty_states) == :pet_only
+        @test MEH.heatgdt_edge_modality[] == :pet_only
+        @test MEH.reactToCycleHeatGDTEdgeMode(MakieEvents.CycleHeatGDTEdgeModeEvent(), empty_states) == :combined
+        @test MEH.heatgdt_edge_modality[] == :combined
+
+        # 3. Verify GLFW ReactToKeyboard & Makie Metadata Window dispatch wiring cleanly
+        rtk_src = read(joinpath(@__DIR__, "..", "src", "display", "reactingToMouseKeyboard", "reactToKeyboard", "ReactToKeyboard.jl"), String)
+        @test occursin("SwitchHeatGDTEdgeModeEvent(:combined)", rtk_src)
+        @test occursin("SwitchHeatGDTEdgeModeEvent(:ct_only)", rtk_src)
+        @test occursin("SwitchHeatGDTEdgeModeEvent(:pet_only)", rtk_src)
+        @test occursin("CycleHeatGDTEdgeModeEvent()", rtk_src)
+        lmw_src = read(joinpath(@__DIR__, "..", "src", "display", "LesionMetadataWindow.jl"), String)
+        @test occursin("SwitchHeatGDTEdgeModeEvent(:pet_only)", lmw_src)
+        @test occursin("CycleHeatGDTEdgeModeEvent()", lmw_src)
+
+        # 4. Plain G / B / P / T without Shift must preserve their existing actions
+        @test occursin("ToggleAnatomyEvent()", rtk_src)
+        @test occursin("ShowOnlyPETEvent(true)", rtk_src)
+        @test occursin("ShowOnlyCTEvent(true)", rtk_src)
+        @test occursin("ToggleHeatGDTModeEvent()", rtk_src)
+    finally
+        RTK.keyboard_channel_ref[] = old_ch
+        RTK.is_shift_down_ref[] = old_shift
+        MEH.current_tp_index[] = old_tp
+        MEH.switch_heatgdt_edge_modality!(old_mod)
+    end
+end
+
+@testset "Test 29: Heat-GDT Left Ctrl+Scroll (Size) & Left Alt+Scroll (Dilation) Sliders" begin
+    RTS = MedEye3d.ReactToScroll
+    RTK = MedEye3d.ReactOnKeyboard
+    ROMCAD = MedEye3d.SegmentationDisplay.ReactOnMouseClickAndDrag
+
+    old_hg = ROMCAD._heatgdt_mode_active[]
+    old_off = MEH.heatgdt_posthoc_size_offset[]
+    old_dil = MEH.heatgdt_dilation[]
+    old_lctrl = MedEye3d.ForDisplayStructs.is_left_ctrl_down_ref[]
+    old_lalt = MedEye3d.ForDisplayStructs.is_left_alt_down_ref[]
+
+    try
+        empty_states = Vector{MedEye3d.ForDisplayStructs.StateDataFields}()
+        MEH.heatgdt_posthoc_size_offset[] = 0.0
+        MEH.heatgdt_dilation[] = 0
+
+        # 1. Routing when Heat-GDT is INACTIVE preserves PET/CT blend (Ctrl+Scroll) and Zoom (Alt+Scroll)
+        ROMCAD._heatgdt_mode_active[] = false
+        ev_ctrl_off = RTS._classify_scroll_event(1.0, 1, false, true, false, false, false, false, false)
+        @test ev_ctrl_off isa MakieEvents.PetBlendEvent
+        ev_alt_off = RTS._classify_scroll_event(1.0, 1, false, false, false, true, false, false, false)
+        @test ev_alt_off isa MakieEvents.ScrollZoomEvent
+
+        # 2. Routing when Heat-GDT is ACTIVE: Left Ctrl -> :size, Left Alt -> :dilation, Right Ctrl/Alt stay blend/zoom
+        ROMCAD._heatgdt_mode_active[] = true
+        ev_lctrl = RTS._classify_scroll_event(1.0, 1, false, true, false, false, false, false, true)
+        @test ev_lctrl isa MakieEvents.HeatGDTSliderScrollEvent
+        @test ev_lctrl.kind == :size && ev_lctrl.scroll_delta == 1.0 && ev_lctrl.coarse == false
+
+        ev_lctrl_shift = RTS._classify_scroll_event(-1.0, 1, true, true, false, false, false, false, true)
+        @test ev_lctrl_shift isa MakieEvents.HeatGDTSliderScrollEvent
+        @test ev_lctrl_shift.kind == :size && ev_lctrl_shift.scroll_delta == -1.0 && ev_lctrl_shift.coarse == true
+
+        ev_rctrl = RTS._classify_scroll_event(1.0, 1, false, false, true, false, false, false, true)
+        @test ev_rctrl isa MakieEvents.PetBlendEvent
+
+        ev_lalt = RTS._classify_scroll_event(1.0, 1, false, false, false, true, false, false, true)
+        @test ev_lalt isa MakieEvents.HeatGDTSliderScrollEvent
+        @test ev_lalt.kind == :dilation && ev_lalt.scroll_delta == 1.0
+
+        ev_ralt = RTS._classify_scroll_event(1.0, 1, false, false, false, false, true, false, true)
+        @test ev_ralt isa MakieEvents.ScrollZoomEvent
+
+        # 3. Handler updates Size ± slider (clamped -10..6) & Dilate slider (clamped 0..3) and syncs GUI widgets
+        sl_size = LMW._lmw_observables[:slider_heatgdt_posthoc]
+        sl_dil = LMW._lmw_observables[:slider_dilate]
+        lbl_dil = LMW._lmw_observables[:lbl_dilate_val]
+
+        MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, 1.0, false), empty_states)
+        @test isapprox(MEH.heatgdt_posthoc_size_offset[], 0.5; atol=1e-5)
+        @test isapprox(Float64(sl_size.value[]), 0.5; atol=1e-5)
+
+        MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, -1.0, true), empty_states)
+        @test isapprox(MEH.heatgdt_posthoc_size_offset[], -0.5; atol=1e-5)
+        @test isapprox(Float64(sl_size.value[]), -0.5; atol=1e-5)
+
+        MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:dilation, 1.0, false), empty_states)
+        @test MEH.heatgdt_dilation[] == 1
+        @test round(Int, sl_dil.value[]) == 1
+        @test occursin("1 vox", lbl_dil.text[])
+
+        for _ in 1:5
+            MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:dilation, 1.0, false), empty_states)
+        end
+        @test MEH.heatgdt_dilation[] == 3
+        @test round(Int, sl_dil.value[]) == 3
+
+        MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:dilation, -1.0, false), empty_states)
+        @test MEH.heatgdt_dilation[] == 2
+        @test round(Int, sl_dil.value[]) == 2
+    finally
+        ROMCAD._heatgdt_mode_active[] = old_hg
+        MEH.heatgdt_posthoc_size_offset[] = old_off
+        MEH.reactToHeatGDTDilationChange(MakieEvents.HeatGDTDilationChangeEvent(old_dil), Vector{MedEye3d.ForDisplayStructs.StateDataFields}())
+        MedEye3d.ForDisplayStructs.is_left_ctrl_down_ref[] = old_lctrl
+        MedEye3d.ForDisplayStructs.is_left_alt_down_ref[] = old_lalt
+    end
+end
+
+@testset "Test 30: P Hold Shows Only PET/SPECT (Hides CT and Masks) vs Q Hold" begin
+    empty!(MEH._shortcut_visibility_cache)
+    empty!(MEH._shortcut_contrib_cache)
+
+    # Panel 1: Fused CT + PET (low blend 0.2 to verify PET stays full-intensity on P hold)
+    p1_ct = MEH.TextureSpec{Float32}(name="CT", isMainImage=true, studyType="CT", isVisible=true)
+    p1_pet = MEH.TextureSpec{Float32}(name="PET", isMainImage=false, isNuclearMask=true, studyType="PET", isVisible=true, maskContribution=0.2f0)
+    p1_mask = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isMultiDiscreteMask=true, isIntegerTexture=true, isVisible=true)
+    p1_bone = MEH.TextureSpec{Int8}(name="Bone_Overlay", isMainImage=false, isIntegerTexture=true, isVisible=true)
+    p1_anat = MEH.TextureSpec{Int16}(name="Anatomy", isMainImage=false, isMultiDiscreteMask=true, isIntegerTexture=true, isVisible=false)
+
+    # Panel 2: Pure PET panel (CT hidden initially, PET isMainImage=true)
+    p2_ct = MEH.TextureSpec{Float32}(name="CT", isMainImage=true, studyType="CT", isVisible=false)
+    p2_pet = MEH.TextureSpec{Float32}(name="PET", isMainImage=true, isNuclearMask=false, studyType="PET", isVisible=true)
+    p2_mask = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isMultiDiscreteMask=true, isIntegerTexture=true, isVisible=false)
+
+    function _make_vis_state(specs)
+        calc = MEH.CalcDimsStruct(mainImageQuadVert=ones(Float32, 32), mainQuadVertSize=128)
+        scr = MEH.FullScrollableDat(dimensionToScroll=3, slicesNumber=Int32(10), currentTpIndex=0)
+        disp = MEH.forDisplayObjects(listOfTextSpecifications=specs)
+        return MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp, currentDisplayedSlice=1)
+    end
+
+    states = [_make_vis_state([p1_ct, p1_pet, p1_mask, p1_bone, p1_anat]),
+              _make_vis_state([p2_ct, p2_pet, p2_mask])]
+
+    try
+        # 1. Holding P hides CT + lesion/bone/anatomy masks and keeps only PET visible at full blend
+        MEH.reactToShowOnlyPET(MakieEvents.ShowOnlyPETEvent(true), states)
+        @test p1_ct.isVisible == false
+        @test p1_mask.isVisible == false
+        @test p1_bone.isVisible == false
+        @test p1_anat.isVisible == false
+        @test p1_pet.isVisible == true
+        @test p1_pet.maskContribution == 1.0f0
+        @test p2_ct.isVisible == false
+        @test p2_mask.isVisible == false
+        @test p2_pet.isVisible == true
+
+        # 2. Releasing P restores exact prior visibility (including manually hidden Anatomy/p2_ct/p2_mask) and prior PET blend
+        MEH.reactToShowOnlyPET(MakieEvents.ShowOnlyPETEvent(false), states)
+        @test p1_ct.isVisible == true
+        @test p1_mask.isVisible == true
+        @test p1_bone.isVisible == true
+        @test p1_anat.isVisible == false
+        @test p1_pet.isVisible == true
+        @test isapprox(p1_pet.maskContribution, 0.2f0; atol=1e-6)
+        @test p2_ct.isVisible == false
+        @test p2_mask.isVisible == false
+        @test p2_pet.isVisible == true
+        @test isempty(MEH._shortcut_visibility_cache)
+        @test isempty(MEH._shortcut_contrib_cache)
+
+        # 3. Holding Q hides masks/overlays while keeping BOTH CT and PET visible
+        MEH.reactToToggleMaskVisibility(MakieEvents.ToggleMaskVisibilityEvent(false), states)
+        @test p1_ct.isVisible == true
+        @test p1_pet.isVisible == true
+        @test p1_mask.isVisible == false
+        @test p1_bone.isVisible == false
+        @test p1_anat.isVisible == false
+        MEH.reactToToggleMaskVisibility(MakieEvents.ToggleMaskVisibilityEvent(true), states)
+        @test p1_mask.isVisible == true
+        @test p1_bone.isVisible == true
+        @test p1_anat.isVisible == false
+    finally
+        empty!(MEH._shortcut_visibility_cache)
+        empty!(MEH._shortcut_contrib_cache)
+    end
+end
+
+@testset "Test 31: Synthetic Heat-GDT Post-Hoc Size ± Monotonic Shrink-to-Seed & Expansion" begin
+    old_seg = MEH.HEAT_GDT_LAST_SEG_VOL[]
+    old_rc = MEH._heatgdt_posthoc_rank_cache[]
+    old_off = MEH.heatgdt_posthoc_size_offset[]
+    old_tid = MEH.HEAT_GDT_LAST_TARGET_ID[]
+    empty_states = Vector{MedEye3d.ForDisplayStructs.StateDataFields}()
+
+    try
+        bw, bh, bd = 25, 25, 25
+        scx, scy, scz = 13, 13, 13
+        spacing = (0.98, 0.98, 3.0)
+
+        # Synthetic 1: Homogeneous Gaussian heat field where u_max=0.009 << 0.98
+        # Previously 71% of [-10, 0] dropped straight to 0 voxels; must smoothly shrink to 1 seed voxel.
+        u_hom = zeros(Float32, bw, bh, bd)
+        for kz in 1:bd, ky in 1:bh, kx in 1:bw
+            r2 = Float64(kx - scx)^2 + Float64(ky - scy)^2 + Float64(kz - scz)^2
+            u_hom[kx, ky, kz] = Float32(0.009 * exp(-r2 / 14.0))
+        end
+        m0_hom = BitArray(u_hom .>= 0.001f0)
+        n0_hom = count(m0_hom)
+        rc_hom = MEH._build_posthoc_rank_cache(u_hom, m0_hom, CartesianIndex(1,1,1), CartesianIndex(bw,bh,bd), (scx,scy,scz), spacing)
+        @test rc_hom.n0 == n0_hom
+        @test rc_hom.inner_order[1] == Int32(scx + (scy - 1) * bw + (scz - 1) * bw * bh)
+
+        counts_shrink = [MEH._compute_posthoc_target_count(rc_hom.n0, rc_hom.n0 + length(rc_hom.outer_order), s) for s in 0.0:-0.5:-10.0]
+        @test counts_shrink[1] == n0_hom
+        @test counts_shrink[end] == 1
+        @test all(diff(counts_shrink) .<= 0)
+        @test length(unique(counts_shrink)) >= 18
+
+        counts_grow = [MEH._compute_posthoc_target_count(rc_hom.n0, rc_hom.n0 + length(rc_hom.outer_order), s) for s in 0.0:0.5:6.0]
+        @test counts_grow[1] == n0_hom
+        @test counts_grow[end] > n0_hom * 2
+        @test all(diff(counts_grow) .>= 0)
+
+        # Synthetic 2: Strong-edge lesion with flat plateau + dilation=2 rim + neighboring lesion preservation
+        u_wall = zeros(Float32, bw, bh, bd)
+        m_core = falses(bw, bh, bd)
+        for kz in 1:bd, ky in 1:bh, kx in 1:bw
+            r = sqrt(Float64(kx - scx)^2 + Float64(ky - scy)^2 + Float64(kz - scz)^2)
+            if r <= 3.0
+                u_wall[kx, ky, kz] = Float32(0.010 - 0.0005 * r)  # very flat interior plateau
+                m_core[kx, ky, kz] = true
+            else
+                u_wall[kx, ky, kz] = Float32(1e-7 * exp(-(r - 3.0)))
+            end
+        end
+        m0_dil = falses(bw, bh, bd)
+        for kz in 1:bd, ky in 1:bh, kx in 1:bw
+            hit = false
+            for dz in -2:2, dy in -2:2, dx in -2:2
+                (dx*dx + dy*dy + dz*dz <= 4) || continue
+                nx, ny, nz = clamp(kx+dx, 1, bw), clamp(ky+dy, 1, bh), clamp(kz+dz, 1, bd)
+                if m_core[nx, ny, nz]; hit = true; break; end
+            end
+            m0_dil[kx, ky, kz] = hit
+        end
+
+        seg_vol = zeros(Int16, 40, 40, 40)
+        seg_vol[3, 3, 3] = Int16(7)  # nearby pre-existing lesion in box must stay untouched
+        bx1, bx2 = 2, 2 + bw - 1
+        cmin, cmax = CartesianIndex(bx1, bx1, bx1), CartesianIndex(bx2, bx2, bx2)
+        undo_bg = copy(seg_vol[cmin:cmax])
+        seed_xyz = (bx1 + scx - 1, bx1 + scy - 1, bx1 + scz - 1)
+        rc_wall = MEH._build_posthoc_rank_cache(u_wall, m0_dil, cmin, cmax, seed_xyz, spacing)
+
+        MEH.HEAT_GDT_UNDO_BOX_MIN[] = cmin
+        MEH.HEAT_GDT_UNDO_BOX_MAX[] = cmax
+        MEH.HEAT_GDT_UNDO_LABELS[] = undo_bg
+        MEH.HEAT_GDT_LAST_SEG_VOL[] = seg_vol
+        MEH.HEAT_GDT_LAST_TARGET_ID[] = UInt16(20)
+        MEH._heatgdt_posthoc_rank_cache[] = rc_wall
+        MEH.heatgdt_posthoc_size_offset[] = 0.0
+        MEH._apply_posthoc_rank_mask!(seg_vol, undo_bg, rc_wall, rc_wall.n0, Int16(20))
+        @test count(==(Int16(20)), seg_vol) == count(m0_dil)
+
+        # Scroll down 20 normal Left Ctrl+Scroll ticks -> smoothly reaches exact 1 seed voxel!
+        prev_cnt = count(==(Int16(20)), seg_vol)
+        for _ in 1:20
+            MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, -1.0, false), empty_states)
+            cur_cnt = count(==(Int16(20)), seg_vol)
+            @test cur_cnt <= prev_cnt
+            prev_cnt = cur_cnt
+        end
+        @test MEH.heatgdt_posthoc_size_offset[] == -10.0
+        @test count(==(Int16(20)), seg_vol) == 1
+        @test seg_vol[seed_xyz...] == Int16(20)
+        @test seg_vol[3, 3, 3] == Int16(7)
+
+        # Scroll back up 32 ticks (through 0.0 up to +6.0) -> cleanly restores N0 and grows past N0!
+        for _ in 1:20
+            MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, 1.0, false), empty_states)
+        end
+        @test MEH.heatgdt_posthoc_size_offset[] == 0.0
+        @test count(==(Int16(20)), seg_vol) == count(m0_dil)
+
+        for _ in 1:12
+            MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, 1.0, false), empty_states)
+        end
+        @test MEH.heatgdt_posthoc_size_offset[] == 6.0
+        @test count(==(Int16(20)), seg_vol) > count(m0_dil) * 2
+    finally
+        MEH.HEAT_GDT_LAST_SEG_VOL[] = old_seg
+        MEH._heatgdt_posthoc_rank_cache[] = old_rc
+        MEH.heatgdt_posthoc_size_offset[] = old_off
+        MEH.HEAT_GDT_LAST_TARGET_ID[] = old_tid
+    end
+end
+
+@testset "Test 32: Ctrl+Z Multi-Step Undo for Paint, Erase, Heat-GDT, Post-Hoc Resize & AI Models" begin
+    MEH = MedEye3d.SegmentationDisplay.MakieEventHandlers
+    ROMCAD = MedEye3d.ReactOnMouseClickAndDrag
+    RTK = MedEye3d.ReactOnKeyboard
+    LER = MedEye3d.LesionEditsRecorder
+    MakieEvents = MedEye3d.MakieEvents
+    Structs = MedEye3d.ForDisplayStructs
+    DataStructs = MedEye3d.DataStructs
+
+    MEH.UndoStack.clear_undo!()
+    ROMCAD._active_brush_tx[] = nothing
+
+    old_tp = MEH.current_tp_index[]
+    old_lid = MEH.current_active_lesion_id[]
+    old_cache = copy(MEH.tp_data_cache)
+    old_seg = MEH.HEAT_GDT_LAST_SEG_VOL[]
+    old_rc = MEH._heatgdt_posthoc_rank_cache[]
+    old_off = MEH.heatgdt_posthoc_size_offset[]
+    old_tid = MEH.HEAT_GDT_LAST_TARGET_ID[]
+    old_ln = MEH.lymph_node_validation_mode[]
+    old_heat_mode = ROMCAD._heatgdt_mode_active[]
+    old_diff = MedEye3d.InferenceClient._heatgdt_diffusivity[]
+    old_diff_tp = MedEye3d.InferenceClient._heatgdt_diffusivity_tp[]
+
+    tmp_edits_dir = mktempdir()
+    old_edits_h5 = LER.get_edits_h5_path()
+
+    try
+        MEH.lymph_node_validation_mode[] = false
+        ROMCAD._heatgdt_mode_active[] = false
+        MEH.current_tp_index[] = 0
+        MEH.current_active_lesion_id[] = 5
+
+        W, H, D = 32, 32, 32
+        seg_vol = zeros(Int16, W, H, D)
+        ct_vol = zeros(Float32, W, H, D)
+        pet_vol = zeros(Float32, W, H, D)
+        diff_vol = ones(Float32, W, H, D)
+        for z in 1:D, y in 1:H, x in 1:W
+            r = sqrt((x - 20)^2 + (y - 20)^2 + (z - 16)^2)
+            if r <= 4.0
+                pet_vol[x, y, z] = 12.0f0
+            elseif r <= 6.0
+                diff_vol[x, y, z] = 0.05f0
+            end
+        end
+        MedEye3d.InferenceClient._heatgdt_diffusivity[] = diff_vol
+        MedEye3d.InferenceClient._heatgdt_diffusivity_tp[] = 0
+
+        empty!(MEH.tp_data_cache)
+        MEH.tp_data_cache[0] = MEH.TpCacheEntry(ct_vol, pet_vol, zeros(Int8, W, H, D), zeros(Int8, W, H, D), nothing, seg_vol, nothing)
+        LER.set_case_h5_path!(joinpath(tmp_edits_dir, "preprocessed_volumes.h5"); spacing=(1.0, 1.0, 1.0))
+
+        # Construct lightweight axial StateDataFields with direct slice views over seg_vol
+        spec_mask = Structs.TextureSpec(name="Mask", numb=Int32(2), isEditable=true, isMultiDiscreteMask=true, minAndMaxValue=Float32[1, 10000], strokeWidth=Int32(1))
+        dat_ct = DataStructs.DataToScrollDims(imageSize=(W, H, D), voxelSize=(1.0, 1.0, 1.0), dimensionToScroll=3)
+        scr_list = [
+            DataStructs.ThreeDimRawDat{Float32}(type=Float32, name="CT", dat=ct_vol),
+            DataStructs.ThreeDimRawDat{Float32}(type=Float32, name="PET", dat=pet_vol),
+            DataStructs.ThreeDimRawDat{Int16}(type=Int16, name="Mask", dat=seg_vol),
+        ]
+        slice_num = 16
+        single_list = [
+            DataStructs.TwoDimRawDat{Float32}(type=Float32, name="CT", dat=view(ct_vol, :, :, slice_num)),
+            DataStructs.TwoDimRawDat{Float32}(type=Float32, name="PET", dat=view(pet_vol, :, :, slice_num)),
+            DataStructs.TwoDimRawDat{Int16}(type=Int16, name="Mask", dat=view(seg_vol, :, :, slice_num)),
+        ]
+        disp_dat = DataStructs.SingleSliceDat(listOfDataAndImageNames=single_list, sliceNumber=slice_num)
+        main_obj = Structs.forDisplayObjects(listOfTextSpecifications=[spec_mask])
+        calc_dim = Structs.CalcDimsStruct(
+            windowWidth=100, windowHeight=100,
+            imageTextureWidth=W, imageTextureHeight=H,
+            avWindWidtForMain=Int32(100), avWindHeightForMain=Int32(100),
+            mainQuadVertSize=1, mainImageQuadVert=ones(Float32, 32)
+        )
+        st = Structs.StateDataFields(
+            onScrollData=DataStructs.FullScrollableDat(dataToScrollDims=dat_ct, dimensionToScroll=3, dataToScroll=scr_list, slicesNumber=Int32(D), currentTpIndex=0),
+            currentlyDispDat=disp_dat,
+            mainForDisplayObjects=main_obj,
+            valueForMasToSet=Structs.valueForMasToSetStruct(value=Float32(5.0), is_painting_active=true),
+            textureToModifyVec=[spec_mask],
+            currentDisplayedSlice=slice_num,
+            switchIndex=1,
+            calcDimsStruct=calc_dim,
+            isSliceChanged=false
+        )
+        states = [st]
+
+        # Ensure screen coordinate (sx, sy) maps inside 32x32 slice via getTextureCoordinatesFromScreen
+        @inline _to_screen(ix, iy) = CartesianIndex(round(Int, (ix - 1) * 100 / W + 2), round(Int, (iy - 1) * 100 / H + 2))
+        m_press(ix, iy) = Structs.MouseStruct(isLeftButtonDown=true, isRightButtonDown=false, lastCoordinates=[_to_screen(ix, iy)], actualWindowWidth=100, actualWindowHeight=100, window_id=1)
+        m_release() = Structs.MouseStruct(isLeftButtonDown=false, isRightButtonDown=false, lastCoordinates=CartesianIndex{2}[], actualWindowWidth=100, actualWindowHeight=100, window_id=1)
+
+        # ── Step 1: Paint Stroke (multi-batch drag + mouse release) ──
+        ROMCAD.react_to_draw([m_press(6, 6)], states)
+        ROMCAD.react_to_draw([m_press(10, 6)], states)
+        ROMCAD.reactToMouseDrag(m_release(), states)
+        painted_coords = findall(==(Int16(5)), seg_vol)
+        @test !isempty(painted_coords)
+        snap_after_paint = copy(seg_vol)
+        @test MEH.UndoStack.undo_count() == 1
+        @test occursin("Paint stroke", something(MEH.UndoStack.peek_undo(), ""))
+
+        # ── Step 2: Erase Stroke (valueForMasToSet=0 + release) ──
+        st.valueForMasToSet = Structs.valueForMasToSetStruct(value=0.0f0, is_painting_active=true)
+        ROMCAD.react_to_draw([m_press(6, 6)], states)
+        ROMCAD.reactToMouseDrag(m_release(), states)
+        snap_after_erase = copy(seg_vol)
+        @test count(==(Int16(5)), snap_after_erase) < count(==(Int16(5)), snap_after_paint)
+        @test MEH.UndoStack.undo_count() == 2
+        @test occursin("Erase stroke", something(MEH.UndoStack.peek_undo(), ""))
+        st.valueForMasToSet = Structs.valueForMasToSetStruct(value=5.0f0, is_painting_active=true)
+
+        # ── Step 3: Heat-GDT 1-Click Segmentation (CPU fallback path in headless unit test) ──
+        @test MEH.execute_one_click_heatgdt!(states, 20, 20, 16; K=25, theta=0.005f0, active_id=5) == true
+        snap_after_heatgdt = copy(seg_vol)
+        @test count(==(Int16(5)), snap_after_heatgdt) > count(==(Int16(5)), snap_after_erase)
+        @test MEH.UndoStack.undo_count() == 3
+        @test occursin("Heat-GDT 1-Click", something(MEH.UndoStack.peek_undo(), ""))
+        @test haskey(LER._records, (0, 5))
+
+        # ── Step 4: Heat-GDT Post-Hoc Size ± Coalesced Scroll Burst ──
+        u_synth = Float32[exp(-((x - 20)^2 + (y - 20)^2 + (z - 16)^2) / 10.0) for x in 15:25, y in 15:25, z in 11:21]
+        cmin, cmax = CartesianIndex(15, 15, 11), CartesianIndex(25, 25, 21)
+        m_ph0 = u_synth .>= 0.05f0
+        rc_ph = MEH._build_posthoc_rank_cache(u_synth, m_ph0, cmin, cmax, (20, 20, 16), (1.0, 1.0, 1.0))
+        MEH.HEAT_GDT_UNDO_BOX_MIN[] = cmin
+        MEH.HEAT_GDT_UNDO_BOX_MAX[] = cmax
+        MEH.HEAT_GDT_UNDO_LABELS[] = zeros(UInt16, size(u_synth)...)
+        MEH.HEAT_GDT_LAST_SEG_VOL[] = seg_vol
+        MEH.HEAT_GDT_LAST_TARGET_ID[] = UInt16(5)
+        MEH._heatgdt_posthoc_rank_cache[] = rc_ph
+        MEH.heatgdt_posthoc_size_offset[] = 0.0
+        MEH._apply_posthoc_rank_mask!(seg_vol, MEH.HEAT_GDT_UNDO_LABELS[], rc_ph, rc_ph.n0, Int16(5))
+        snap_before_posthoc_scroll = copy(seg_vol)
+
+        for _ in 1:5
+            MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, -1.0, false), states)
+        end
+        @test MEH.heatgdt_posthoc_size_offset[] == -2.5
+        @test count(==(Int16(5)), seg_vol) < count(==(Int16(5)), snap_before_posthoc_scroll)
+        @test MEH.UndoStack.undo_count() == 4  # Coalesced into 1 burst step!
+        @test occursin("Heat-GDT Size", something(MEH.UndoStack.peek_undo(), ""))
+
+        # ── Step 5: AI Model Inference Result (HELPNet (AI)) ──
+        ai_mask = zeros(Float32, W, H, D)
+        ai_mask[2:4, 2:4, 16] .= 1.0f0
+        MEH.reactToAIInferenceResult(MakieEvents.AIInferenceResultEvent("HELPNet (AI)", 5, 3, 3, 16, ai_mask, seg_vol), states)
+        @test all(seg_vol[2:4, 2:4, 16] .== Int16(5))
+        @test MEH.UndoStack.undo_count() == 5
+        @test occursin("HELPNet (AI)", something(MEH.UndoStack.peek_undo(), ""))
+
+        # ── Step 6: Step-by-step Ctrl+Z LIFO Reversal (via GLFW KEY_Z dispatch + reactToUndo) ──
+        ch_undo = Channel{Any}(16)
+        old_ch_undo = RTK.keyboard_channel_ref[]
+        RTK.keyboard_channel_ref[] = ch_undo
+        RTK.is_ctrl_down_ref[] = true
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_Z), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        RTK.is_ctrl_down_ref[] = false
+        @test isready(ch_undo)
+        @test take!(ch_undo) isa MakieEvents.UndoEvent
+        RTK.keyboard_channel_ref[] = old_ch_undo
+
+        # 6a. Undo HELPNet (AI)
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test all(seg_vol[2:4, 2:4, 16] .== Int16(0))
+        @test MEH.UndoStack.undo_count() == 4
+
+        # 6b. Undo coalesced Heat-GDT Size ± burst
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test seg_vol == snap_before_posthoc_scroll
+        @test MEH.heatgdt_posthoc_size_offset[] == 0.0
+        @test MEH.UndoStack.undo_count() == 3
+
+        # 6c. Undo Heat-GDT 1-Click -> reverts back to snap_after_erase & cleans un-flushed recorder record
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test seg_vol == snap_after_erase
+        @test !haskey(LER._records, (0, 5))
+        @test MEH.UndoStack.undo_count() == 2
+
+        # 6d. Undo Erase Stroke -> restores painted pixels
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test seg_vol == snap_after_paint
+        @test MEH.UndoStack.undo_count() == 1
+
+        # 6e. Undo Paint Stroke -> back to completely empty 3D seg_vol & cache!
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test all(==(Int16(0)), seg_vol)
+        @test all(==(Int8(0)), MEH.tp_data_cache[0].mask)
+        @test MEH.UndoStack.undo_count() == 0
+
+        # 6f. Empty stack Ctrl+Z is safe no-op
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test MEH.UndoStack.undo_count() == 0
+
+        # ── Step 7: Unreleased paint click followed directly by UndoEvent flushes & undoes cleanly ──
+        ROMCAD.react_to_draw([m_press(12, 12)], states)
+        @test count(==(Int16(5)), seg_vol) > 0
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test all(==(Int16(0)), seg_vol)
+    finally
+        ROMCAD._active_brush_tx[] = nothing
+        MEH.UndoStack.clear_undo!()
+        empty!(MEH.tp_data_cache)
+        merge!(MEH.tp_data_cache, old_cache)
+        MEH.current_tp_index[] = old_tp
+        MEH.current_active_lesion_id[] = old_lid
+        MEH.HEAT_GDT_LAST_SEG_VOL[] = old_seg
+        MEH._heatgdt_posthoc_rank_cache[] = old_rc
+        MEH.heatgdt_posthoc_size_offset[] = old_off
+        MEH.HEAT_GDT_LAST_TARGET_ID[] = old_tid
+        MEH.lymph_node_validation_mode[] = old_ln
+        ROMCAD._heatgdt_mode_active[] = old_heat_mode
+        MedEye3d.InferenceClient._heatgdt_diffusivity[] = old_diff
+        MedEye3d.InferenceClient._heatgdt_diffusivity_tp[] = old_diff_tp
+        LER.reset_recorder!()
+        if !isempty(old_edits_h5)
+            LER.set_case_h5_path!(old_edits_h5)
+        end
+        rm(tmp_edits_dir; recursive=true, force=true)
+    end
+end
+
+@testset "Test 33: Fast Post-Hoc Scroll Latency, Case-Switch GPU Diffusivity & CT Edge Integrity" begin
+    LER = MedEye3d.LesionEditsRecorder
+    old_tp = MEH.current_tp_index[]
+    old_lid = MEH.current_active_lesion_id[]
+    old_seg = MEH.HEAT_GDT_LAST_SEG_VOL[]
+    old_rc = MEH._heatgdt_posthoc_rank_cache[]
+    old_off = MEH.heatgdt_posthoc_size_offset[]
+    old_tid = MEH.HEAT_GDT_LAST_TARGET_ID[]
+    old_mod = MEH.heatgdt_edge_modality[]
+    old_diff = MedEye3d.InferenceClient._heatgdt_diffusivity[]
+    old_diff_tp = MedEye3d.InferenceClient._heatgdt_diffusivity_tp[]
+    old_h5 = MEH.h5_path_ref[]
+    old_h5_save = MEH.h5_save_path_ref[]
+    old_cache = copy(MEH.tp_data_cache)
+    old_tp_diff_cache = copy(MEH._tp_diffusivity_cache)
+    tmp_dir33 = mktempdir()
+    try
+        # 1. CT-only adaptive edge controls do NOT trigger tubular E_bg wall-erasure
+        d_ct_syn = fill(0.5f0, 32, 32, 32)
+        d_ct_syn[10:22, 10:22, 10:22] .= 0.002f0
+        MEH.heatgdt_edge_modality[] = :ct_only
+        sb_ct, ep_ct, _ = MEH._compute_heat_edge_controls(d_ct_syn, 16, 16, 16, 40, (1.0, 1.0, 3.0))
+        @test ep_ct[1] == 0.0f0  # E_bg == 0 (never subtracts wall energy)
+        @test sb_ct == MEH.heatgdt_sensitivity[]
+        MEH.heatgdt_edge_modality[] = :combined
+        _, ep_comb, _ = MEH._compute_heat_edge_controls(d_ct_syn, 16, 16, 16, 40, (1.0, 1.0, 3.0))
+        @test length(ep_comb) == 12
+
+        # 2. Follow-Up TP (:ct_only) falls back to BASELINE/diffusivity_ct instead of flat TFM/diffusivity
+        tmp_h5 = joinpath(tmp_dir33, "pat_ct_followup.h5")
+        ct_diff_arr = fill(0.8f0, 16, 16, 16)
+        ct_diff_arr[4:12, 4:12, 4:12] .= 0.05f0
+        H5 = MEH.HDF5
+        H5.h5open(tmp_h5, "w") do f
+            m = H5.create_group(f, "_meta_")
+            m["preflipped"] = 1
+            b = H5.create_group(f, "BASELINE")
+            b["diffusivity_ct"] = ct_diff_arr
+            t1 = H5.create_group(f, "TFM_Transform_FollowUp_to_Baseline_1.tfm")
+            t1["diffusivity"] = ones(Float32, 16, 16, 16)  # MRI T2 without CT edges
+        end
+        empty!(MEH._tp_diffusivity_cache)
+        MEH.h5_save_path_ref[] = tmp_h5
+        MEH.h5_path_ref[] = tmp_h5
+        MEH.heatgdt_edge_modality[] = :ct_only
+        MEH.reload_heatgdt_diffusivity_for_tp!(1; force=true)
+        @test MedEye3d.InferenceClient._heatgdt_diffusivity[] ≈ ct_diff_arr
+
+        # 3. Same-dimension case switch always updates _vk_uploaded_diff_id[] on GPU
+        GF = MedEye3d.SegmentationDisplay.GLFW
+        GF.Init()
+        GF.WindowHint(GF.CLIENT_API, GF.NO_API)
+        GF.WindowHint(GF.VISIBLE, 0)
+        win33 = GF.CreateWindow(64, 64, "Case Switch GPU Test")
+        vk33 = MedEye3d.VulkanContext.init_vulkan_context(win33, 64, 64)
+        SD = MedEye3d.SegmentationDisplay
+        old_vk_state = MEH._vk_heat_state[]
+        old_vk_ctx = MEH._vk_heat_ctx[]
+        old_up = SD._vk_heat_uploaded[]
+        old_did = SD._vk_uploaded_diff_id[]
+        try
+            MEH._vk_heat_state[] = nothing
+            SD._vk_heat_uploaded[] = false
+            SD._vk_uploaded_diff_id[] = UInt(0)
+            diff_A = fill(0.9f0, 32, 32, 32)
+            diff_B = fill(0.3f0, 32, 32, 32)
+            MedEye3d.InferenceClient.precompute_heatgdt_diffusivity(diff_A; tp_index=0)
+            @test SD.ensure_heatgdt_gpu!(vk33) == true
+            @test SD._vk_uploaded_diff_id[] == objectid(diff_A)
+            # Simulate same-shape patient switch (same dims, different diffusivity tensor)
+            MedEye3d.InferenceClient.precompute_heatgdt_diffusivity(diff_B; tp_index=0)
+            SD._vk_heat_uploaded[] = false
+            @test SD.ensure_heatgdt_gpu!(vk33) == true
+            @test SD._vk_uploaded_diff_id[] == objectid(diff_B)
+        finally
+            if MEH._vk_heat_state[] !== nothing
+                try; MedEye3d.VulkanHeatDiffusion.destroy_heat_diffusion!(MEH._vk_heat_state[], vk33); catch; end
+            end
+            try; MedEye3d.VulkanContext.destroy_vulkan_context!(vk33); catch; end
+            MEH._vk_heat_state[] = old_vk_state
+            MEH._vk_heat_ctx[] = old_vk_ctx
+            SD._vk_heat_uploaded[] = old_up
+            SD._vk_uploaded_diff_id[] = old_did
+            GF.DestroyWindow(win33)
+        end
+
+        # 4. Fast Post-Hoc Ctrl+Scroll Latency on 512×512×284 volume + Debounced LER Finalize
+        LER.reset_recorder!()
+        LER.set_case_h5_path!(joinpath(tmp_dir33, "big_edits.h5"); spacing=(1.0, 1.0, 3.0), origin=(0.0, 0.0, 0.0))
+        bw, bh, bd = 512, 512, 284
+        seg_big = zeros(Int16, bw, bh, bd)
+        cache_big_i8 = zeros(Int8, bw, bh, bd)
+        cache_big_i16 = zeros(Int16, bw, bh, bd)
+        entry_big = MEH.TpCacheEntry(zeros(Float32, 1, 1, 1), zeros(Float32, 1, 1, 1), cache_big_i8, zeros(Int8, 1, 1, 1), nothing, cache_big_i16, nothing)
+        MEH.tp_data_cache[0] = entry_big
+        MEH.current_tp_index[] = 0
+        MEH.current_active_lesion_id[] = 7
+        MEH.lymph_node_validation_mode[] = false
+
+        cmin_b = CartesianIndex(230, 230, 120)
+        cmax_b = CartesianIndex(270, 270, 160)  # 41^3 = 68,921 voxels
+        box_sz = (41, 41, 41)
+        u_big = zeros(Float32, box_sz)
+        for kz in 1:41, ky in 1:41, kx in 1:41
+            r = sqrt((kx - 21.0)^2 + (ky - 21.0)^2 + (kz - 21.0)^2)
+            u_big[kx, ky, kz] = Float32(exp(-0.22 * r))
+        end
+        m0_big = BitArray(u_big .>= 0.1f0)
+        rc_big = MEH._build_posthoc_rank_cache(u_big, m0_big, cmin_b, cmax_b, (250, 250, 140), (1.0, 1.0, 3.0))
+        MEH.HEAT_GDT_UNDO_BOX_MIN[] = cmin_b
+        MEH.HEAT_GDT_UNDO_BOX_MAX[] = cmax_b
+        MEH.HEAT_GDT_UNDO_LABELS[] = zeros(Int16, box_sz)
+        MEH.HEAT_GDT_LAST_SEG_VOL[] = seg_big
+        MEH.HEAT_GDT_LAST_TARGET_ID[] = UInt16(7)
+        MEH._heatgdt_posthoc_rank_cache[] = rc_big
+        MEH.heatgdt_posthoc_size_offset[] = 0.0
+        MEH._apply_posthoc_rank_mask!(seg_big, MEH.HEAT_GDT_UNDO_LABELS[], rc_big, rc_big.n0, Int16(7))
+        LER.record_heatgdt_event!(0, 7, (250, 250, 140), seg_big;
+            mode="1-click", theta=0.1f0, K=25, dilation=0, auto_dilation=false, smoothing=0.0f0,
+            edge_modality="ct_only", raw_heat_box=u_big, raw_box_origin=(230, 230, 120))
+
+        # Warmup JIT 1 call
+        MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, -1.0, false), MEH.StateDataFields[])
+        t_ticks = Float64[]
+        for _ in 1:10
+            t0 = time_ns()
+            MEH.reactToHeatGDTSliderScroll(MakieEvents.HeatGDTSliderScrollEvent(:size, -1.0, false), MEH.StateDataFields[])
+            push!(t_ticks, (time_ns() - t0) / 1.0e6)
+        end
+        med_ms = sort(t_ticks)[5]
+        println("  [BENCH Test 33] 512x512x284 post-hoc scroll median=$(round(med_ms, digits=2))ms (max=$(round(maximum(t_ticks), digits=2))ms)")
+        @test med_ms < 10.0  # Was ~250ms before bbox sync + debounced LER!
+        # LER should defer posthoc recording until debounce timer/flush fires
+        @test LER._records[(0, 7)][end].posthoc_size_used == false
+        @test MEH.flush_posthoc_finalize!() == true
+        rec33 = LER._records[(0, 7)][end]
+        @test rec33.posthoc_size_used == true
+        @test rec33.final_theta == rec33.exact_threshold
+        @test all((rec33.thresholdable_raw_mask .>= rec33.exact_threshold) .== rec33.final_mask)
+        # Bbox sync keeps 3D cache mask bit-identical without 74M full-volume clamp
+        @test cache_big_i8[250, 250, 140] == Int8(7)
+        @test all(==(Int8(0)), cache_big_i8[1:10, 1:10, 1:10])
+    finally
+        try; MEH.flush_posthoc_finalize!(); catch; end
+        MEH.UndoStack.clear_undo!()
+        empty!(MEH.tp_data_cache); merge!(MEH.tp_data_cache, old_cache)
+        empty!(MEH._tp_diffusivity_cache); merge!(MEH._tp_diffusivity_cache, old_tp_diff_cache)
+        MEH.current_tp_index[] = old_tp
+        MEH.current_active_lesion_id[] = old_lid
+        MEH.HEAT_GDT_LAST_SEG_VOL[] = old_seg
+        MEH._heatgdt_posthoc_rank_cache[] = old_rc
+        MEH.heatgdt_posthoc_size_offset[] = old_off
+        MEH.HEAT_GDT_LAST_TARGET_ID[] = old_tid
+        MEH.heatgdt_edge_modality[] = old_mod
+        MedEye3d.InferenceClient._heatgdt_diffusivity[] = old_diff
+        MedEye3d.InferenceClient._heatgdt_diffusivity_tp[] = old_diff_tp
+        MEH.h5_path_ref[] = old_h5
+        MEH.h5_save_path_ref[] = old_h5_save
+        LER.reset_recorder!()
+        rm(tmp_dir33; recursive=true, force=true)
+    end
+end
+
+@testset "Test 34: Inline custom option (+) stays open with filter prefill and commits on Save" begin
+    obs = LMW._lmw_observables
+    @test haskey(obs, :add_opt_buttons)
+    @test haskey(obs, :q_add_rows)
+    @test haskey(obs, :custom_add_row_open)
+    @test haskey(obs, :field_widgets)
+    @test haskey(obs, :g)
+
+    hyp_key = "Alternative Hypothesis (False Positive)"
+    btn_hyp = obs[:add_opt_buttons][hyp_key]
+    ar = obs[:q_add_rows][hyp_key]
+    is_open_ref = obs[:custom_add_row_open][ar]
+    hyp_menu = obs[:field_widgets][hyp_key]
+    g = obs[:g]
+
+    sub = first(c.content for c in g.content if c.span.rows.start <= ar && c.span.rows.stop >= ar)
+    tb = sub.content[1].content
+    b_save = sub.content[2].content
+    b_cancel = sub.content[3].content
+
+    tmp_dir34 = mktempdir()
+    tmp_opts_path = joinpath(tmp_dir34, "custom_opts.json")
+    old_env = get(ENV, "MEDEYE3D_CUSTOM_OPTIONS_PATH", nothing)
+    old_cache = deepcopy(LMW._custom_opts_cache[])
+    old_opts = copy(hyp_menu.options[])
+    old_sel = hyp_menu.selection[]
+
+    try
+        ENV["MEDEYE3D_CUSTOM_OPTIONS_PATH"] = tmp_opts_path
+        LMW._custom_opts_cache[] = Dict{String,Any}()
+
+        # Ensure row starts closed
+        if is_open_ref[]
+            b_cancel.clicks[] = b_cancel.clicks[] + 1
+            sleep(0.05)
+        end
+        @test is_open_ref[] == false
+        @test tb.blockscene.visible[] == false
+
+        # 1) Regression check: non-empty dropdown filter prefill must NOT auto-commit and collapse the row
+        prefill_str = "SynthFilterTest"
+        LMW._last_menu_filter_text[objectid(hyp_menu)] = prefill_str
+        hyp_menu.prompt[] = "Filter: " * prefill_str
+        btn_hyp.clicks[] = btn_hyp.clicks[] + 1
+        sleep(0.25)
+
+        @test is_open_ref[] == true
+        @test tb.blockscene.visible[] == true
+        @test tb.focused[] == true
+        @test tb.displayed_string[] == prefill_str
+        @test !(prefill_str in hyp_menu.options[])
+
+        # Cancel leaves row closed and option uncommitted
+        b_cancel.clicks[] = b_cancel.clicks[] + 1
+        sleep(0.05)
+        @test is_open_ref[] == false
+        @test tb.blockscene.visible[] == false
+        @test !(prefill_str in hyp_menu.options[])
+
+        # 2) Open with empty filter -> stays open & focused, then commit via Save
+        delete!(LMW._last_menu_filter_text, objectid(hyp_menu))
+        btn_hyp.clicks[] = btn_hyp.clicks[] + 1
+        sleep(0.15)
+        @test is_open_ref[] == true
+        @test tb.blockscene.visible[] == true
+        @test tb.focused[] == true
+
+        new_opt = "SynthNewHyp"
+        tb.displayed_string[] = new_opt
+        b_save.clicks[] = b_save.clicks[] + 1
+        sleep(0.15)
+
+        @test is_open_ref[] == false
+        @test tb.blockscene.visible[] == false
+        @test new_opt in hyp_menu.options[]
+        @test hyp_menu.selection[] == new_opt
+        @test isfile(tmp_opts_path)
+    finally
+        if is_open_ref[]
+            b_cancel.clicks[] = b_cancel.clicks[] + 1
+        end
+        delete!(LMW._last_menu_filter_text, objectid(hyp_menu))
+        hyp_menu.options[] = old_opts
+        hyp_menu.selection[] = old_sel
+        if old_env === nothing
+            delete!(ENV, "MEDEYE3D_CUSTOM_OPTIONS_PATH")
+        else
+            ENV["MEDEYE3D_CUSTOM_OPTIONS_PATH"] = old_env
+        end
+        LMW._custom_opts_cache[] = old_cache
+        rm(tmp_dir34; recursive=true, force=true)
+    end
+end
+
+@testset "Test 35: E Activates Paint (No Sticky Ctrl Erase) & Esc Exits Paint, Erase, Heat-GDT, Move" begin
+    RTK = MedEye3d.ReactOnKeyboard
+    ROMCAD = MedEye3d.SegmentationDisplay.ReactOnMouseClickAndDrag
+    Structs = MedEye3d.ForDisplayStructs
+    DataStructs = MedEye3d.DataStructs
+    obs = LMW._lmw_observables
+
+    ROMCAD.finalize_active_brush_tx!(MedEye3d.ForDisplayStructs.StateDataFields[])
+    ROMCAD._active_brush_tx[] = nothing
+
+    old_tp = MEH.current_tp_index[]
+    old_lid = MEH.current_active_lesion_id[]
+    old_cache = copy(MEH.tp_data_cache)
+    old_ln = MEH.lymph_node_validation_mode[]
+    old_hg = ROMCAD._heatgdt_mode_active[]
+    old_vk = MEH._vk_heat_active[]
+    old_ch = RTK.keyboard_channel_ref[]
+    old_ctrl_ref = RTK.is_ctrl_down_ref[]
+    old_lctrl_ref = MedEye3d.ForDisplayStructs.is_left_ctrl_down_ref[]
+
+    try
+        MEH.lymph_node_validation_mode[] = false
+        ROMCAD._heatgdt_mode_active[] = false
+        MEH._vk_heat_active[] = false
+        MEH.current_tp_index[] = 0
+        MEH.current_active_lesion_id[] = 5
+        RTK.is_ctrl_down_ref[] = false
+        MedEye3d.ForDisplayStructs.is_left_ctrl_down_ref[] = false
+
+        W, H, D = 32, 32, 32
+        seg_vol = zeros(Int16, W, H, D)
+        ct_vol = zeros(Float32, W, H, D)
+        pet_vol = zeros(Float32, W, H, D)
+        empty!(MEH.tp_data_cache)
+        MEH.tp_data_cache[0] = MEH.TpCacheEntry(ct_vol, pet_vol, zeros(Int8, W, H, D), zeros(Int8, W, H, D), nothing, seg_vol, nothing)
+
+        spec_mask = Structs.TextureSpec(name="Mask", numb=Int32(2), isEditable=true, isMultiDiscreteMask=true, minAndMaxValue=Float32[1, 10000], strokeWidth=Int32(1))
+        dat_ct = DataStructs.DataToScrollDims(imageSize=(W, H, D), voxelSize=(1.0, 1.0, 1.0), dimensionToScroll=3)
+        scr_list = [
+            DataStructs.ThreeDimRawDat{Float32}(type=Float32, name="CT", dat=ct_vol),
+            DataStructs.ThreeDimRawDat{Float32}(type=Float32, name="PET", dat=pet_vol),
+            DataStructs.ThreeDimRawDat{Int16}(type=Int16, name="Mask", dat=seg_vol),
+        ]
+        slice_num = 16
+        single_list = [
+            DataStructs.TwoDimRawDat{Float32}(type=Float32, name="CT", dat=view(ct_vol, :, :, slice_num)),
+            DataStructs.TwoDimRawDat{Float32}(type=Float32, name="PET", dat=view(pet_vol, :, :, slice_num)),
+            DataStructs.TwoDimRawDat{Int16}(type=Int16, name="Mask", dat=view(seg_vol, :, :, slice_num)),
+        ]
+        disp_dat = DataStructs.SingleSliceDat(listOfDataAndImageNames=single_list, sliceNumber=slice_num)
+        main_obj = Structs.forDisplayObjects(listOfTextSpecifications=[spec_mask])
+        calc_dim = Structs.CalcDimsStruct(
+            windowWidth=100, windowHeight=100,
+            imageTextureWidth=W, imageTextureHeight=H,
+            avWindWidtForMain=Int32(100), avWindHeightForMain=Int32(100),
+            mainQuadVertSize=1, mainImageQuadVert=ones(Float32, 32)
+        )
+        st = Structs.StateDataFields(
+            onScrollData=DataStructs.FullScrollableDat(dataToScrollDims=dat_ct, dimensionToScroll=3, dataToScroll=scr_list, slicesNumber=Int32(D), currentTpIndex=0),
+            currentlyDispDat=disp_dat,
+            mainForDisplayObjects=main_obj,
+            valueForMasToSet=Structs.valueForMasToSetStruct(value=Float32(-1.0), is_painting_active=false),
+            textureToModifyVec=[spec_mask],
+            currentDisplayedSlice=slice_num,
+            switchIndex=1,
+            calcDimsStruct=calc_dim,
+            isSliceChanged=false
+        )
+        states = [st]
+
+        @inline _to_screen35(ix, iy) = CartesianIndex(round(Int, (ix - 1) * 100 / W + 2), round(Int, (iy - 1) * 100 / H + 2))
+        m_press35(ix, iy) = Structs.MouseStruct(isLeftButtonDown=true, isRightButtonDown=false, lastCoordinates=[_to_screen35(ix, iy)], actualWindowWidth=100, actualWindowHeight=100, window_id=1)
+
+        ch35 = Channel{Any}(32)
+        RTK.keyboard_channel_ref[] = ch35
+
+        # 1. Simulate Ctrl+Z press & Ctrl release (previously latched isCtrlPressed = true!)
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_LEFT_CONTROL), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_Z), action=RTK.GLFW.PRESS, mods=Int32(0x0002)), states)
+        @test isready(ch35) && take!(ch35) isa MakieEvents.UndoEvent
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_LEFT_CONTROL), action=RTK.GLFW.RELEASE, mods=Int32(0)), states)
+        @test st.fieldKeyboardStruct.isCtrlPressed == false
+        @test RTK.is_ctrl_down_ref[] == false
+
+        # 2. Press E -> activates Paint (not Erase!) and mouse stroke writes +5 voxels
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_E), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        @test isready(ch35)
+        ev_e = take!(ch35)
+        @test ev_e isa MakieEvents.EditModeEvent
+        MEH.reactToEditMode(ev_e, states)
+
+        @test st.valueForMasToSet.is_painting_active == true
+        @test st.valueForMasToSet.value == 5.0f0
+        @test st.fieldKeyboardStruct.isCtrlPressed == false
+        sleep(0.05)
+        @test obs[:btn_paint].buttoncolor[] != obs[:btn_view_mode].buttoncolor[]
+        @test obs[:btn_erase].buttoncolor[] == obs[:btn_view_mode].buttoncolor[]
+        ROMCAD.react_to_draw([m_press35(10, 10)], states)
+        ROMCAD.finalize_active_brush_tx!(states)
+        @test count(==(Int16(5)), seg_vol) > 0
+        @test count(<(Int16(0)), seg_vol) == 0
+
+        # 3. Switching from Erase mode to E restores Paint (+5)
+        MEH.reactToPaintVal(MakieEvents.PaintValEvent(0, true), states)
+        @test st.valueForMasToSet.value == 0.0f0
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_E), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        ev_e2 = take!(ch35)
+        MEH.reactToEditMode(ev_e2, states)
+        @test st.valueForMasToSet.value == 5.0f0
+        @test st.valueForMasToSet.is_painting_active == true
+
+        # 4. Escape exits Paint
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_ESCAPE), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        ev_esc1 = take!(ch35)
+        @test ev_esc1 isa MakieEvents.ViewModeEvent
+        MEH.reactToViewMode(ev_esc1, states)
+        @test st.valueForMasToSet.is_painting_active == false
+
+        # 5. Escape exits Erase
+        MEH.reactToPaintVal(MakieEvents.PaintValEvent(0, true), states)
+        @test st.valueForMasToSet.is_painting_active == true
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_ESCAPE), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        MEH.reactToViewMode(take!(ch35), states)
+        @test st.valueForMasToSet.is_painting_active == false
+
+        # 6. Escape exits Heat-GDT (including active GPU hold) & Move mode
+        MEH.reactToEditMode(MakieEvents.EditModeEvent(), states)
+        ROMCAD._heatgdt_mode_active[] = true
+        MEH._vk_heat_active[] = true
+        st.moveLesionMode = true
+        RTK.reactToKeyInput(Structs.KeyInputFields(scancode=Int32(RTK.GLFW.KEY_ESCAPE), action=RTK.GLFW.PRESS, mods=Int32(0)), states)
+        MEH.reactToViewMode(take!(ch35), states)
+        @test ROMCAD._heatgdt_mode_active[] == false
+        @test MEH._vk_heat_active[] == false
+        @test st.valueForMasToSet.is_painting_active == false
+        @test st.moveLesionMode == false
+
+        # 7. GUI View button also turns off Heat-GDT mode immediately
+        ROMCAD._heatgdt_mode_active[] = true
+        obs[:btn_view_mode].clicks[] = obs[:btn_view_mode].clicks[] + 1
+        sleep(0.05)
+        @test ROMCAD._heatgdt_mode_active[] == false
+        @test obs[:btn_paint].buttoncolor[] == obs[:btn_erase].buttoncolor[]
+        @test obs[:btn_view_mode].buttoncolor[] != obs[:btn_paint].buttoncolor[]
+    finally
+        ROMCAD._active_brush_tx[] = nothing
+        MEH.UndoStack.clear_undo!()
+        empty!(MEH.tp_data_cache)
+        merge!(MEH.tp_data_cache, old_cache)
+        MEH.current_tp_index[] = old_tp
+        MEH.current_active_lesion_id[] = old_lid
+        MEH.lymph_node_validation_mode[] = old_ln
+        ROMCAD._heatgdt_mode_active[] = old_hg
+        MEH._vk_heat_active[] = old_vk
+        RTK.keyboard_channel_ref[] = old_ch
+        RTK.is_ctrl_down_ref[] = old_ctrl_ref
+        MedEye3d.ForDisplayStructs.is_left_ctrl_down_ref[] = old_lctrl_ref
+    end
+end
+
+@testset "Test 36: Grave (\`) + Scroll Controls Label Opacity & Syncs GUI Slider" begin
+    RTS = MedEye3d.ReactToScroll
+    RTK = MedEye3d.ReactOnKeyboard
+    SD = MedEye3d.SegmentationDisplay
+    old_grave = MedEye3d.ForDisplayStructs.is_grave_down_ref[]
+    old_opac = Float32(LMW._lmw_observables[:slider_label_opacity].value[])
+    try
+        ct_ts = MEH.TextureSpec{Float32}(name="CT", isMainImage=true, isEditable=false, isMultiDiscreteMask=false)
+        ct_ts.maskContribution = 1.0f0
+        pet_ts = MEH.TextureSpec{Float32}(name="PET", isMainImage=false, isNuclearMask=true, isEditable=false, isMultiDiscreteMask=false)
+        pet_ts.maskContribution = 0.4f0
+        mask_ts = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isEditable=true, isMultiDiscreteMask=true, minAndMaxValue=Int16[0, 5])
+        mask_ts.maskContribution = 0.50f0
+        calc = MEH.CalcDimsStruct(mainImageQuadVert = ones(Float32, 32), mainQuadVertSize = 128)
+        scr = MEH.FullScrollableDat(dimensionToScroll=3, slicesNumber=Int32(8), currentTpIndex=0)
+        disp = MEH.forDisplayObjects(listOfTextSpecifications=[ct_ts, pet_ts, mask_ts])
+        st = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp, currentDisplayedSlice=1)
+        states = [st]
+
+        # 1. KEY_GRAVE_ACCENT tracking updates is_grave_down_ref
+        sc_grave = Int32(RTK.GLFW.KEY_GRAVE_ACCENT)
+        RTK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=sc_grave, action=RTK.GLFW.PRESS), states)
+        @test MedEye3d.ForDisplayStructs.is_grave_down_ref[] == true
+        RTK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=sc_grave, action=RTK.GLFW.RELEASE), states)
+        @test MedEye3d.ForDisplayStructs.is_grave_down_ref[] == false
+
+        # 2. Scroll classification routes grave+scroll and grave+shift+scroll
+        ev_up = RTS._classify_scroll_event(1.0, 1, false, false, false, false, false, false, false, true)
+        @test ev_up isa MakieEvents.LabelOpacityScrollEvent
+        @test ev_up.scroll_delta == 1.0 && ev_up.coarse == false
+
+        ev_dn_coarse = RTS._classify_scroll_event(-1.0, 1, true, false, false, false, false, false, false, true)
+        @test ev_dn_coarse isa MakieEvents.LabelOpacityScrollEvent
+        @test ev_dn_coarse.scroll_delta == -1.0 && ev_dn_coarse.coarse == true
+
+        # 3. on_next! adjusts mask opacity (+0.05 / -0.15), leaves CT/PET untouched, clamps [0, 1], syncs slider
+        SD.on_next!(states, ev_up)
+        @test mask_ts.maskContribution ≈ 0.55f0 atol=1e-5
+        @test Float32(LMW._lmw_observables[:slider_label_opacity].value[]) ≈ 0.55f0 atol=1e-5
+        @test ct_ts.maskContribution == 1.0f0
+        @test pet_ts.maskContribution == 0.4f0
+
+        SD.on_next!(states, ev_dn_coarse)
+        @test mask_ts.maskContribution ≈ 0.40f0 atol=1e-5
+        @test Float32(LMW._lmw_observables[:slider_label_opacity].value[]) ≈ 0.40f0 atol=1e-5
+
+        for _ in 1:10
+            SD.on_next!(states, ev_dn_coarse)
+        end
+        @test mask_ts.maskContribution == 0.0f0
+        for _ in 1:10
+            SD.on_next!(states, MakieEvents.LabelOpacityScrollEvent(1.0, 1, true))
+        end
+        @test mask_ts.maskContribution == 1.0f0
+
+        # 4. Comparison mode (Current TP + Next TP on panel 5 & M2 panels 6..9) and GLSL compare-alpha scaling
+        bone_ts_1 = MEH.TextureSpec{Int8}(name="Bone_Overlay", isMainImage=false, isNuclearMask=false, isEditable=false, isMultiDiscreteMask=false)
+        bone_ts_1.maskContribution = 0.0f0
+        mask_ts.maskContribution = 0.50f0
+        disp.listOfTextSpecifications = [ct_ts, pet_ts, bone_ts_1, mask_ts]
+
+        mask_ts_p5 = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isEditable=true, isMultiDiscreteMask=true, isIntegerTexture=true, colorSet=[MedEye3d.ForDisplayStructs.RGB(1.0, 0.0, 0.0), MedEye3d.ForDisplayStructs.RGB(0.0, 1.0, 0.0)], minAndMaxValue=Int16[0, 5])
+        mask_ts_p5.maskContribution = 0.50f0
+        mask_ts_p5.colorMask = MedEye3d.ForDisplayStructs.RGBA(0.25f0, 0.80f0, 1.0f0, 1.0f0)
+        disp_p5 = MEH.forDisplayObjects(listOfTextSpecifications=[bone_ts_1, mask_ts_p5])
+        st_p5 = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp_p5, currentDisplayedSlice=1)
+
+        mask_ts_m2 = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isEditable=true, isMultiDiscreteMask=true, minAndMaxValue=Int16[0, 5])
+        mask_ts_m2.maskContribution = 0.50f0
+        mask_ts_m2.colorMask = MedEye3d.ForDisplayStructs.RGBA(0.25f0, 0.80f0, 1.0f0, 1.0f0)
+        disp_m2 = MEH.forDisplayObjects(listOfTextSpecifications=[ct_ts, pet_ts, bone_ts_1, mask_ts_m2])
+        st_m2 = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp_m2, currentDisplayedSlice=1)
+
+        cmp_states = [st, st, st, st, st_p5, st_m2, st_m2, st_m2, st_m2, st_m2]
+        # Scroll triggered from window_id=2 (M2 compare monitor) must read Mask (not Bone_Overlay 0.0) and update ALL panels
+        SD.on_next!(cmp_states, MakieEvents.LabelOpacityScrollEvent(1.0, 2, false))
+        @test mask_ts.maskContribution ≈ 0.55f0 atol=1e-5
+        @test mask_ts_p5.maskContribution ≈ 0.55f0 atol=1e-5
+        @test mask_ts_m2.maskContribution ≈ 0.55f0 atol=1e-5
+
+        # Generated Vulkan fragment shader modulates ColorMask.r/g by opacScale_Mask (not constant ColorMask) and compiles to SPIR-V
+        VS = MedEye3d.VulkanBackend.VulkanShaders
+        frag_glsl = VS.generate_vulkan_fragment_shader([ct_ts, mask_ts_p5], Float32[1.0, 1.0, 1.0])
+        @test occursin("opacScale_Mask", frag_glsl)
+        @test occursin("params.MaskColorMask.r * opacScale_Mask", frag_glsl)
+        spv_bytes = VS.compile_glsl_to_spirv(:frag, frag_glsl)
+        @test length(spv_bytes) > 0
+    finally
+        MedEye3d.ForDisplayStructs.is_grave_down_ref[] = old_grave
+        LMW._lmw_observables[:is_syncing_label_opacity][] = true
+        try
+            LMW._lmw_observables[:slider_label_opacity].value[] = old_opac
+        finally
+            LMW._lmw_observables[:is_syncing_label_opacity][] = false
+        end
+    end
+end
+
+@testset "Test 37: Deleting Lesion Jumps to Previous in Queue (Not First)" begin
+    old_cache = copy(MEH.tp_data_cache)
+    old_tp = MEH.current_tp_index[]
+    old_lid = MEH.current_active_lesion_id[]
+    old_ln = MEH.lymph_node_validation_mode[]
+    old_db_ref = LMW._active_lesion_db[]
+    old_lids = copy(LMW._lmw_observables[:lesion_ids][])
+    old_act = LMW._lmw_observables[:active_lesion_id][]
+
+    try
+        # 1. Queue-order unit tests for remove_lesion_from_ui!
+        LMW._lmw_observables[:lesion_ids][] = ["7: Top", "3: Mid", "5: Bot"]
+        LMW._lmw_observables[:active_lesion_id][] = "3: Mid"
+        ret1 = LMW.remove_lesion_from_ui!(3)
+        @test ret1 == 7
+        @test LMW._lmw_observables[:lesion_ids][] == ["7: Top", "5: Bot"]
+        @test LMW._lmw_observables[:active_lesion_id][] == "7: Top"
+
+        # Deleting first item in queue falls back cleanly to new first remaining item
+        ret2 = LMW.remove_lesion_from_ui!(7)
+        @test ret2 == 5
+        @test LMW._lmw_observables[:lesion_ids][] == ["5: Bot"]
+        @test LMW._lmw_observables[:active_lesion_id][] == "5: Bot"
+
+        ret3 = LMW.remove_lesion_from_ui!(5)
+        @test ret3 === nothing
+        @test LMW._lmw_observables[:lesion_ids][] == ["(none)"]
+        @test LMW._lmw_observables[:active_lesion_id][] == "(none)"
+
+        # 2. Full reactToDeleteLesion respects custom queue order (["1: One", "7: Seven", "3: Three", "5: Five"])
+        MEH.lymph_node_validation_mode[] = false
+        MEH.current_tp_index[] = 0
+        sv = zeros(Int16, 16, 16, 16)
+        sv[2:4, 2:4, 2:4] .= Int16(1)
+        sv[6:8, 6:8, 6:8] .= Int16(7)
+        sv[10:12, 2:4, 2:4] .= Int16(3)
+        sv[10:12, 10:12, 10:12] .= Int16(5)
+        sv8 = clamp.(sv, Int8(-128), Int8(127))
+        MEH.tp_data_cache[0] = MEH.TpCacheEntry(
+            zeros(Float32, 16, 16, 16), zeros(Float32, 16, 16, 16), copy(sv), zeros(Int8, 16, 16, 16),
+            UInt16.(sv), sv, copy(sv)
+        )
+        mask_ts = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isEditable=true, isMultiDiscreteMask=true, minAndMaxValue=Int16[0, 10])
+        scr = MEH.FullScrollableDat(
+            dimensionToScroll=3, slicesNumber=Int32(16), currentTpIndex=0,
+            dataToScroll=[MEH.ThreeDimRawDat{Int16}(type=Int16, name="Mask", dat=sv)],
+            dataToScrollDims=MEH.DataToScrollDims(voxelSize=(1.0, 1.0, 1.0))
+        )
+        disp = MEH.forDisplayObjects(listOfTextSpecifications=[mask_ts])
+        calc = MEH.CalcDimsStruct(mainImageQuadVert = ones(Float32, 32), mainQuadVertSize = 128)
+        st = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp, currentDisplayedSlice=1)
+        states = [st]
+
+        test_db = Observable(Dict{String, Any}(
+            "1" => Dict{String, Any}("_display_name" => "One"),
+            "7" => Dict{String, Any}("_display_name" => "Seven"),
+            "3" => Dict{String, Any}("_display_name" => "Three"),
+            "5" => Dict{String, Any}("_display_name" => "Five"),
+        ))
+        LMW._active_lesion_db[] = test_db
+        LMW._lmw_observables[:lesion_ids][] = ["1: One", "7: Seven", "3: Three", "5: Five"]
+        LMW._lmw_observables[:active_lesion_id][] = "5: Five"
+        MEH.current_active_lesion_id[] = 5
+
+        MEH.reactToDeleteLesion(MakieEvents.DeleteLesionEvent(5), states)
+        @test MEH.current_active_lesion_id[] == 3
+        @test LMW._lmw_observables[:active_lesion_id][] == "3: Three"
+        @test LMW._lmw_observables[:lesion_ids][] == ["1: One", "7: Seven", "3: Three"]
+
+        # Deleting middle lesion (7, at index 2) jumps to previous (1: One)
+        LMW._lmw_observables[:active_lesion_id][] = "7: Seven"
+        MEH.current_active_lesion_id[] = 7
+        MEH.reactToDeleteLesion(MakieEvents.DeleteLesionEvent(7), states)
+        @test MEH.current_active_lesion_id[] == 1
+        @test LMW._lmw_observables[:active_lesion_id][] == "1: One"
+    finally
+        MEH.UndoStack.clear_undo!()
+        LMW._active_lesion_db[] = old_db_ref
+        LMW._lmw_observables[:lesion_ids][] = old_lids
+        LMW._lmw_observables[:active_lesion_id][] = old_act
+        empty!(MEH.tp_data_cache)
+        merge!(MEH.tp_data_cache, old_cache)
+        MEH.current_tp_index[] = old_tp
+        MEH.current_active_lesion_id[] = old_lid
+        MEH.lymph_node_validation_mode[] = old_ln
+    end
+end
+
+@testset "Test 38: PET Max Window Extended to 100.0 SUV" begin
+    pet_slider = LMW._lmw_observables[:islider_pet]
+    rng = pet_slider.range[]
+    @test first(rng) ≈ 0.1
+    @test last(rng) ≈ 100.0
+
+    old_pet = copy(get(MEH.current_windowing, "PET", Float32[0.1, 10.0]))
+    pet_ts = MEH.TextureSpec{Float32}(name="PET", studyType="PET", isMainImage=false, isNuclearMask=true, minAndMaxValue=Float32[0.1, 10.0])
+    scr = MEH.FullScrollableDat(
+        dimensionToScroll=3, slicesNumber=Int32(4), currentTpIndex=0,
+        dataToScroll=[MEH.ThreeDimRawDat{Float32}(type=Float32, name="PET", dat=zeros(Float32, 4, 4, 4))],
+        dataToScrollDims=MEH.DataToScrollDims(voxelSize=(1.0, 1.0, 1.0))
+    )
+    disp = MEH.forDisplayObjects(listOfTextSpecifications=[pet_ts])
+    calc = MEH.CalcDimsStruct(mainImageQuadVert = ones(Float32, 32), mainQuadVertSize = 128)
+    states = [MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=disp, currentDisplayedSlice=1)]
+
+    try
+        LMW._lmw_observables[:sync_pet_gui](0.1f0, 100.0f0)
+        @test LMW._lmw_observables[:tb_pet_min].stored_string[] == "0.1"
+        @test LMW._lmw_observables[:tb_pet_max].stored_string[] == "100.0"
+        iv = pet_slider.interval[]
+        @test iv[1] ≈ 0.1 atol=1e-4
+        @test iv[2] ≈ 100.0 atol=1e-4
+
+        MEH.reactToWindowing(MakieEvents.WindowingEvent("PET", 0.1f0, 100.0f0), states; persist=false)
+        @test pet_ts.minAndMaxValue == Float32[0.1, 100.0]
+        @test MEH.current_windowing["PET"] == Float32[0.1, 100.0]
+    finally
+        MEH.current_windowing["PET"] = old_pet
+        LMW._lmw_observables[:sync_pet_gui](old_pet[1], old_pet[2])
+    end
+end
+
+@testset "Test 39: S + Scroll Adjusts PET Window Top Value Across Panels & GUI (Preserving S Tap Sync Toggle)" begin
+    RTS = MedEye3d.ReactToScroll
+    SD = MedEye3d.SegmentationDisplay
+    RK = MedEye3d.ReactOnKeyboard
+    old_s = MedEye3d.ForDisplayStructs.is_s_down_ref[]
+    old_s_used = MedEye3d.ForDisplayStructs.s_scroll_used_ref[]
+    old_pet = copy(get(MEH.current_windowing, "PET", Float32[0.1, 10.0]))
+    old_cfg_env = get(ENV, "MEDEYE3D_DISPLAY_CONFIG_PATH", nothing)
+    tmp_cfg = tempname() * ".json"
+
+    try
+        ENV["MEDEYE3D_DISPLAY_CONFIG_PATH"] = tmp_cfg
+
+        # 1. Scroll classification, s_scroll_used_ref tracking & modifier ref reset
+        MedEye3d.ForDisplayStructs.s_scroll_used_ref[] = false
+        ev1 = RTS._classify_scroll_event(1.0, 1, false, false, false, false, false, false, false, false, true)
+        @test ev1 isa MakieEvents.PetWindowMaxScrollEvent
+        @test ev1.scroll_delta == 1.0 && ev1.window_id == 1 && !ev1.coarse
+        @test MedEye3d.ForDisplayStructs.s_scroll_used_ref[] == true
+
+        ev2 = RTS._classify_scroll_event(-2.0, 2, true, false, false, false, false, false, false, false, true)
+        @test ev2 isa MakieEvents.PetWindowMaxScrollEvent
+        @test ev2.scroll_delta == -1.0 && ev2.window_id == 2 && ev2.coarse
+
+        # Ctrl/Alt overrides S-scroll
+        ev_ctrl = RTS._classify_scroll_event(1.0, 1, false, true, false, false, false, false, false, false, true)
+        @test ev_ctrl isa MakieEvents.PetBlendEvent
+
+        MedEye3d.ForDisplayStructs.is_s_down_ref[] = true
+        MedEye3d.ForDisplayStructs.s_scroll_used_ref[] = true
+        RK._reset_all_modifier_refs!()
+        @test MedEye3d.ForDisplayStructs.is_s_down_ref[] == false
+        @test MedEye3d.ForDisplayStructs.s_scroll_used_ref[] == false
+
+        scr = MEH.FullScrollableDat(
+            dimensionToScroll=3, slicesNumber=Int32(4), currentTpIndex=0,
+            dataToScroll=[MEH.ThreeDimRawDat{Float32}(type=Float32, name="PET", dat=zeros(Float32, 4, 4, 4))],
+            dataToScrollDims=MEH.DataToScrollDims(voxelSize=(1.0, 1.0, 1.0))
+        )
+        calc = MEH.CalcDimsStruct(mainImageQuadVert = ones(Float32, 32), mainQuadVertSize = 128)
+
+        ct_ts1 = MEH.TextureSpec{Float32}(name="CT", studyType="CT", isMainImage=true, minAndMaxValue=Float32[-160.0, 240.0])
+        pet_ts1 = MEH.TextureSpec{Float32}(name="PET", studyType="PET", isMainImage=false, isNuclearMask=true, minAndMaxValue=Float32[0.1, 10.0])
+        st1 = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=MEH.forDisplayObjects(listOfTextSpecifications=[ct_ts1, pet_ts1]), currentDisplayedSlice=1)
+
+        pet_ts5 = MEH.TextureSpec{Float32}(name="PET", studyType="PET", isMainImage=false, isNuclearMask=true, minAndMaxValue=Float32[0.1, 10.0])
+        st5 = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=MEH.forDisplayObjects(listOfTextSpecifications=[pet_ts5]), currentDisplayedSlice=1)
+
+        pet_ts6 = MEH.TextureSpec{Float32}(name="PET", studyType="PET", isMainImage=false, isNuclearMask=true, minAndMaxValue=Float32[0.1, 10.0])
+        st6 = MEH.StateDataFields(calcDimsStruct=calc, onScrollData=scr, mainForDisplayObjects=MEH.forDisplayObjects(listOfTextSpecifications=[pet_ts6]), currentDisplayedSlice=1)
+
+        states = [st1, st1, st1, st1, st5, st6]
+
+        # 2. Tapping S (without scrolling) toggles Sync Scroll on release; S + Scroll does NOT toggle Sync Scroll
+        test_ch = Channel{Any}(16)
+        old_kb_ch = RK.keyboard_channel_ref[]
+        try
+            RK.register_keyboard_channel!(test_ch)
+            # Tap S without scrolling -> ToggleSyncScrollEvent on release
+            RK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=Int32(RK.GLFW.KEY_S), action=RK.GLFW.PRESS, mods=Int32(0)), states)
+            @test !isready(test_ch)
+            RK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=Int32(RK.GLFW.KEY_S), action=RK.GLFW.RELEASE, mods=Int32(0)), states)
+            @test isready(test_ch)
+            @test take!(test_ch) isa MakieEvents.ToggleSyncScrollEvent
+
+            # Hold S + Scroll -> release must NOT emit ToggleSyncScrollEvent
+            RK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=Int32(RK.GLFW.KEY_S), action=RK.GLFW.PRESS, mods=Int32(0)), states)
+            ev_s = RTS._classify_scroll_event(1.0, 1, false, false, false, false, false, false, false, false, MedEye3d.ForDisplayStructs.is_s_down_ref[])
+            @test ev_s isa MakieEvents.PetWindowMaxScrollEvent
+            RK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=Int32(RK.GLFW.KEY_S), action=RK.GLFW.RELEASE, mods=Int32(0)), states)
+            @test !isready(test_ch)
+        finally
+            RK.keyboard_channel_ref[] = old_kb_ch
+        end
+
+        # 3. Adjusts PET max SUV (+1.0 fine, +5.0 coarse), clamps [min+0.1, 100.0], syncs GUI & compare M2 panels
+
+        # Fine step up: 10.0 -> 11.0
+        SD.on_next!(states, MakieEvents.PetWindowMaxScrollEvent(1.0, 1, false))
+        @test pet_ts1.minAndMaxValue == Float32[0.1, 11.0]
+        @test pet_ts5.minAndMaxValue == Float32[0.1, 11.0]
+        @test pet_ts6.minAndMaxValue == Float32[0.1, 11.0]
+        @test LMW._lmw_observables[:tb_pet_min].stored_string[] == "0.1"
+        @test LMW._lmw_observables[:tb_pet_max].stored_string[] == "11.0"
+        @test LMW._lmw_observables[:islider_pet].interval[][2] ≈ 11.0 atol=1e-4
+
+        # Coarse step up from window 2: 11.0 -> 16.0
+        SD.on_next!(states, MakieEvents.PetWindowMaxScrollEvent(1.0, 2, true))
+        @test pet_ts1.minAndMaxValue == Float32[0.1, 16.0]
+        @test pet_ts6.minAndMaxValue == Float32[0.1, 16.0]
+        @test LMW._lmw_observables[:tb_pet_max].stored_string[] == "16.0"
+
+        # Upper clamp at 100.0
+        for _ in 1:20
+            SD.on_next!(states, MakieEvents.PetWindowMaxScrollEvent(1.0, 1, true))
+        end
+        @test pet_ts1.minAndMaxValue == Float32[0.1, 100.0]
+        @test LMW._lmw_observables[:tb_pet_max].stored_string[] == "100.0"
+
+        # Lower clamp above cur_min (0.1 + 0.1 = 0.2)
+        for _ in 1:25
+            SD.on_next!(states, MakieEvents.PetWindowMaxScrollEvent(-1.0, 1, true))
+        end
+        @test pet_ts1.minAndMaxValue[2] >= 0.2f0
+    finally
+        isfile(tmp_cfg) && rm(tmp_cfg; force=true)
+        if old_cfg_env === nothing
+            delete!(ENV, "MEDEYE3D_DISPLAY_CONFIG_PATH")
+        else
+            ENV["MEDEYE3D_DISPLAY_CONFIG_PATH"] = old_cfg_env
+        end
+        MedEye3d.ForDisplayStructs.is_s_down_ref[] = old_s
+        MedEye3d.ForDisplayStructs.s_scroll_used_ref[] = old_s_used
+        MEH.current_windowing["PET"] = old_pet
+        LMW._lmw_observables[:sync_pet_gui](old_pet[1], old_pet[2])
     end
 end

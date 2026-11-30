@@ -136,6 +136,13 @@ Full documentation, architecture manuals, and code examples are available in the
 
 - [Getting Started & Installation](docs/src/manual/get_started.md)
 - [Code Examples & Tutorials](docs/src/manual/code_example.md)
+- [Preprocessing Documentation Hub (PET/CT, SPECT/CT, MRI, Edge Models & External Checkpoints)](docs/preprocessing/README.md)
+  - [PET/CT Preprocessing & Semi-Supervised Edge Models](docs/preprocessing/pet_ct_preprocessing.md)
+  - [SPECT/CT (Lu-177 PSMA) Preprocessing](docs/preprocessing/spect_ct_preprocessing.md)
+  - [MRI & Multiparametric Prostate MRI Preprocessing](docs/preprocessing/mri_preprocessing.md)
+  - [`lymph_node_rules` Integration & Data Requirements](docs/preprocessing/lymph_node_rules_integration.md)
+  - [External Models, Checkpoints, HuggingFace & TotalSegmentator Tokens](docs/preprocessing/external_models_and_tokens.md)
+- [Preprocessing & XNAT Operations Overview](docs/preprocessing_and_xnat_guide.md)
 - [AI Inference Pipeline & Docker Architecture](docs/src/manual/ai_inference_pipeline.md)
 - [GPU Kernels & Post-Processing](docs/src/manual/gpu_kernels_and_postprocessing.md)
 - [QuadView 4-Panel Layout & 3D Navigation](docs/src/manual/quad_view_and_navigation.md)

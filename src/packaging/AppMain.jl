@@ -356,6 +356,9 @@ function run_viewer_loop(mainViewer, makie_win=nothing)
                 close(mainViewer.channel)
             end
         catch; end
+        try
+            MEH.shutdown_h5_persistence!()
+        catch; end
         for _ in 1:20
             try; GLFW.PollEvents(); catch; end
             sleep(0.01)
@@ -559,8 +562,21 @@ function launch_from_h5(h5_path::String; quad::Bool=true)
     h5_init = try
         HDF5.h5open(h5_path, "r")
     catch e
-        @error "Failed to open HDF5 file: $e"
-        return
+        err_str = sprint(showerror, e)
+        h5clear_bin = Sys.which("h5clear")
+        if h5clear_bin !== nothing && (occursin("already open for write", err_str) || occursin("h5clear", err_str))
+            @warn "Detected dirty HDF5 consistency flag on startup ($h5_path); running h5clear -s..."
+            try
+                run(pipeline(`$h5clear_bin -s $h5_path`; stdout=devnull, stderr=devnull))
+                HDF5.h5open(h5_path, "r")
+            catch e2
+                @error "Failed to open HDF5 file even after h5clear: $e2"
+                return
+            end
+        else
+            @error "Failed to open HDF5 file: $e"
+            return
+        end
     end
 
     # Check if this is a preprocessed multi-study dataset
@@ -768,20 +784,30 @@ function launch_from_h5(h5_path::String; quad::Bool=true)
         push!(studies, ("PET", 0, "BASELINE", base_ct, base_pet, base_mask, "PET_Lesions_0", "", "", "", "", ""))
     end
 
+    function _read_h5_geom_tuple(h5f::HDF5.File, ct_fname::AbstractString, attr_name::String, default_val::NTuple{3, Float64})
+        try
+            base_ct_path = "BASELINE/$ct_fname"
+            if haskey(h5f, base_ct_path)
+                ct_attrs = HDF5.attributes(h5f[base_ct_path])
+                if haskey(ct_attrs, attr_name)
+                    return NTuple{3, Float64}(Tuple(Float64.(read(ct_attrs[attr_name]))))
+                end
+            end
+            if haskey(h5f, "BASELINE")
+                base_attrs = HDF5.attributes(h5f["BASELINE"])
+                if haskey(base_attrs, attr_name)
+                    return NTuple{3, Float64}(Tuple(Float64.(read(base_attrs[attr_name]))))
+                end
+            end
+        catch
+        end
+        return default_val
+    end
+
     base_ct_fname = studies[1][4]
     base_mask_fname = studies[1][6]
-    first_spacing = try
-        ct_attrs = HDF5.attributes(h5_init["BASELINE/$base_ct_fname"])
-        if haskey(ct_attrs, "spacing")
-            Tuple(Float64.(read(ct_attrs["spacing"])))
-        elseif haskey(HDF5.attributes(h5_init["BASELINE"]), "spacing")
-            Tuple(Float64.(read(HDF5.attributes(h5_init["BASELINE"])["spacing"])))
-        else
-            (1.5234375, 1.5234375, 3.0)
-        end
-    catch
-        (1.5234375, 1.5234375, 3.0)
-    end
+    first_spacing = _read_h5_geom_tuple(h5_init, base_ct_fname, "spacing", (1.5234375, 1.5234375, 3.0))
+    first_origin = _read_h5_geom_tuple(h5_init, base_ct_fname, "origin", (0.0, 0.0, 0.0))
     display_spacing = first_spacing
 
     is_preflipped = haskey(h5_init, "_meta_/preflipped") && read(h5_init["_meta_/preflipped"]) == 1
@@ -1774,6 +1800,7 @@ function launch_from_h5(h5_path::String; quad::Bool=true)
                 if length(mainViewer.states) >= 10
                     MedEye3d.ReactOnMouseClickAndDrag.registerMouseClickFunctions(new_window, mainViewer.states[6].calcDimsStruct, mainViewer.channel, 2)
                     MedEye3d.ReactToScroll.registerMouseScrollFunctions(new_window, mainViewer.channel, 2)
+                    MedEye3d.ReactOnKeyboard.registerKeyboardFunctions(new_window, mainViewer.channel)
                     
                     GLFW.SetFramebufferSizeCallback(new_window, (win, fb_w, fb_h) -> begin
                         win_w, win_h = GLFW.GetWindowSize(win)
@@ -1923,7 +1950,10 @@ function launch_from_h5(h5_path::String; quad::Bool=true)
                             if MedEye3d.LesionEditsRecorder.has_pending_edits()
                                 MEH.flush_all_dirty_masks!()
                             end
-                            MedEye3d.LesionEditsRecorder.set_case_h5_path!(new_h5_path)
+                            sw_ct = new_studies[1][4]
+                            sw_sp = _read_h5_geom_tuple(h5_new, sw_ct, "spacing", (1.5234375, 1.5234375, 3.0))
+                            sw_or = _read_h5_geom_tuple(h5_new, sw_ct, "origin", (0.0, 0.0, 0.0))
+                            MedEye3d.LesionEditsRecorder.set_case_h5_path!(new_h5_path; spacing=sw_sp, origin=sw_or)
                         catch e
                             @warn "[XNAT-SWITCH] LesionEditsRecorder reset failed: $e"
                         end

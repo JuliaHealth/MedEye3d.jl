@@ -20,6 +20,10 @@ export XnatCredentials,
        clear_cached_credentials,
        is_token_valid_locally,
        get_auth_headers,
+       get_session_headers,
+       ensure_jsession!,
+       clear_jsession_cache!,
+       is_auth_backoff_active,
        validate_credentials,
        issue_token_from_userpass,
        auto_verify_credentials
@@ -211,6 +215,164 @@ function is_token_valid_locally(creds::XnatCredentials)::Bool
     return now_sec < (creds.expires_at - 900.0)
 end
 
+const _jsession_lock = ReentrantLock()
+const _cached_jsession = Ref{Tuple{String, String, Float64}}(("", "", 0.0))
+const _auth_401_backoff = Ref{Tuple{String, Float64}}(("", 0.0))
+
+function _creds_cache_key(creds::XnatCredentials)::String
+    return "$(creds.server_url)|$(creds.alias)|$(creds.secret)"
+end
+
+"""
+    clear_jsession_cache!()
+
+Clears any cached XNAT JSESSIONID cookie and resets 401 rate-limit backoff.
+"""
+function clear_jsession_cache!()
+    lock(_jsession_lock) do
+        _cached_jsession[] = ("", "", 0.0)
+        _auth_401_backoff[] = ("", 0.0)
+    end
+    return nothing
+end
+
+function _store_jsession!(creds::XnatCredentials, jsess::AbstractString)
+    clean_js = strip(String(jsess))
+    isempty(clean_js) && return nothing
+    lock(_jsession_lock) do
+        _cached_jsession[] = (_creds_cache_key(creds), clean_js, time())
+        _auth_401_backoff[] = ("", 0.0)
+    end
+    return clean_js
+end
+
+function _trip_auth_401_backoff!(creds::XnatCredentials; cooldown_sec::Float64=60.0)
+    lock(_jsession_lock) do
+        _cached_jsession[] = ("", "", 0.0)
+        _auth_401_backoff[] = (_creds_cache_key(creds), time() + cooldown_sec)
+    end
+end
+
+function is_auth_backoff_active(creds::XnatCredentials)::Bool
+    key = _creds_cache_key(creds)
+    return lock(_jsession_lock) do
+        bkey, until_t = _auth_401_backoff[]
+        return bkey == key && time() < until_t
+    end
+end
+
+function _extract_jsession_from_headers(headers)::String
+    for (k, v) in headers
+        if lowercase(String(k)) == "set-cookie"
+            m = match(r"JSESSIONID=([^;\s]+)", String(v))
+            if m !== nothing
+                return String(m.captures[1])
+            end
+        end
+    end
+    return ""
+end
+
+function _auth_request_with_fallback(
+    url::String,
+    method::String,
+    headers::Vector{Pair{String, String}},
+    timeout::Float64
+)::Tuple{Int, String, Vector{Pair{String, String}}}
+    last_err = nothing
+    for attempt in 1:2
+        buf = IOBuffer()
+        dl = Downloads.Downloader(grace=0.0)
+        try
+            resp = Downloads.request(url; method=method, headers=headers, output=buf, timeout=timeout, downloader=dl)
+            body = String(take!(buf))
+            return (Int(resp.status), body, Pair{String, String}[Pair(String(k), String(v)) for (k, v) in resp.headers])
+        catch e
+            last_err = e
+            if attempt == 1 && (e isa Downloads.RequestError)
+                sleep(0.15)
+                continue
+            end
+        end
+    end
+    # Fallback via curl CLI when libcurl's Downloads multi-handle hits select/poll errors
+    curl_exe = Sys.which("curl")
+    if curl_exe !== nothing
+        hdr_file = tempname()
+        body_file = tempname()
+        try
+            args = String["-k", "-s", "-X", method, "-D", hdr_file, "-o", body_file, "-w", "%{http_code}", "--max-time", string(max(5, ceil(Int, timeout)))]
+            for (k, v) in headers
+                push!(args, "-H", "$k: $v")
+            end
+            push!(args, url)
+            code_str = strip(read(Cmd(vcat([curl_exe], args)), String))
+            status = tryparse(Int, code_str)
+            if status !== nothing && status > 0
+                body = isfile(body_file) ? read(body_file, String) : ""
+                hdrs = Pair{String, String}[]
+                if isfile(hdr_file)
+                    for ln in readlines(hdr_file)
+                        if occursin(':', ln)
+                            p = split(ln, ':'; limit=2)
+                            push!(hdrs, Pair(String(strip(p[1])), String(strip(p[2]))))
+                        end
+                    end
+                end
+                return (status, body, hdrs)
+            end
+        catch
+        finally
+            try; isfile(hdr_file) && rm(hdr_file; force=true); catch; end
+            try; isfile(body_file) && rm(body_file; force=true); catch; end
+        end
+    end
+    throw(last_err)
+end
+
+"""
+    ensure_jsession!(creds::XnatCredentials; timeout::Float64=10.0, force::Bool=false) -> Union{String, Nothing}
+
+Acquires or reuses a cached XNAT `JSESSIONID` so bulk REST queries share a single Tomcat
+session instead of creating hundreds of server sessions via repeated Basic-auth calls.
+"""
+function ensure_jsession!(creds::XnatCredentials; timeout::Float64=10.0, force::Bool=false)::Union{String, Nothing}
+    if isempty(creds.server_url) || isempty(creds.alias) || isempty(creds.secret)
+        return nothing
+    end
+    key = _creds_cache_key(creds)
+    if !force
+        existing = lock(_jsession_lock) do
+            ckey, jsess, ts = _cached_jsession[]
+            if ckey == key && !isempty(jsess) && (time() - ts) < 600.0
+                return jsess
+            end
+            bkey, until_t = _auth_401_backoff[]
+            if bkey == key && time() < until_t
+                return :backoff
+            end
+            return nothing
+        end
+        existing === :backoff && return nothing
+        existing !== nothing && return String(existing)
+    end
+    jsession_url = "$(creds.server_url)/data/JSESSION"
+    try
+        status, body, hdrs = _auth_request_with_fallback(jsession_url, "GET", get_auth_headers(creds), timeout)
+        if status == 200
+            jsess = _extract_jsession_from_headers(hdrs)
+            isempty(jsess) && (jsess = strip(body))
+            if !isempty(jsess) && !occursin('<', jsess) && length(jsess) < 128
+                return _store_jsession!(creds, jsess)
+            end
+        elseif status == 401
+            _trip_auth_401_backoff!(creds)
+        end
+    catch
+    end
+    return nothing
+end
+
 """
     get_auth_headers(creds::XnatCredentials) -> Vector{Pair{String, String}}
 
@@ -225,52 +387,89 @@ function get_auth_headers(creds::XnatCredentials)::Vector{Pair{String, String}}
 end
 
 """
-    validate_credentials(creds::XnatCredentials; timeout::Float64=5.0) -> Tuple{Bool, String}
+    get_session_headers(creds::XnatCredentials) -> Tuple{Vector{Pair{String, String}}, Bool}
 
-Directly pings the XNAT server to verify the token is active.
-Tries `/data/JSESSION` first (accepting `text/plain, */*`), falling back to `/data/projects?format=json`.
+Returns cached `Cookie: JSESSIONID=...` headers if an active session cookie exists
+(preventing repeated Tomcat session creation), otherwise Basic auth headers.
+Second tuple element indicates whether a cached JSESSIONID cookie was used.
 """
-function validate_credentials(creds::XnatCredentials; timeout::Float64=5.0)::Tuple{Bool, String}
+function get_session_headers(creds::XnatCredentials)::Tuple{Vector{Pair{String, String}}, Bool}
+    key = _creds_cache_key(creds)
+    jsess = lock(_jsession_lock) do
+        ckey, val, ts = _cached_jsession[]
+        (ckey == key && !isempty(val) && (time() - ts) < 600.0) ? val : ""
+    end
+    if !isempty(jsess)
+        return ([
+            "Cookie" => "JSESSIONID=$jsess",
+            "Accept" => "application/json, text/plain, */*"
+        ], true)
+    end
+    return (get_auth_headers(creds), false)
+end
+
+function _format_401_message(body::AbstractString)::String
+    bl = lowercase(body)
+    if occursin("maximum number of user sessions", bl) || occursin("locked", bl)
+        return "Token expired/invalid, max XNAT sessions open, or account temporarily locked (HTTP 401)"
+    end
+    return "Token expired or unauthorized (HTTP 401)"
+end
+
+"""
+    validate_credentials(creds::XnatCredentials; timeout::Float64=12.0) -> Tuple{Bool, String}
+
+Directly pings the XNAT server to verify the token is active using an isolated Downloader
+with curl fallback and caches the returned JSESSIONID for subsequent REST calls.
+"""
+function validate_credentials(creds::XnatCredentials; timeout::Float64=12.0)::Tuple{Bool, String}
     if isempty(creds.server_url) || isempty(creds.alias) || isempty(creds.secret)
         return (false, "Missing server URL or token credentials")
     end
 
-    auth_token = Base64.base64encode("$(creds.alias):$(creds.secret)")
+    clear_jsession_cache!()
+    js_headers = [
+        "Authorization" => "Basic $(Base64.base64encode("$(creds.alias):$(creds.secret)"))",
+        "Accept" => "text/plain, */*"
+    ]
 
     # 1. Primary check: /data/JSESSION (standard XNAT session endpoint, returns 200 + JSESSIONID)
     jsession_url = "$(creds.server_url)/data/JSESSION"
     try
-        buf = IOBuffer()
-        js_headers = [
-            "Authorization" => "Basic $auth_token",
-            "Accept" => "text/plain, */*"
-        ]
-        resp = Downloads.request(jsession_url; method="GET", headers=js_headers, output=buf, timeout=timeout)
-        if resp.status == 200
+        status, body, hdrs = _auth_request_with_fallback(jsession_url, "GET", js_headers, timeout)
+        if status == 200
+            jsess = _extract_jsession_from_headers(hdrs)
+            isempty(jsess) && (jsess = strip(body))
+            if !isempty(jsess) && !occursin('<', jsess) && length(jsess) < 128
+                _store_jsession!(creds, jsess)
+            end
             return (true, "Token valid")
-        elseif resp.status == 401
-            return (false, "Token expired or unauthorized (HTTP 401)")
+        elseif status == 401
+            _trip_auth_401_backoff!(creds)
+            return (false, _format_401_message(body))
         end
-    catch e
+    catch
     end
 
     # 2. Secondary check: /data/projects?format=json
     proj_url = "$(creds.server_url)/data/projects?format=json"
+    proj_headers = [
+        "Authorization" => "Basic $(Base64.base64encode("$(creds.alias):$(creds.secret)"))",
+        "Accept" => "application/json, */*"
+    ]
     try
-        buf = IOBuffer()
-        proj_headers = [
-            "Authorization" => "Basic $auth_token",
-            "Accept" => "application/json, */*"
-        ]
-        resp = Downloads.request(proj_url; method="GET", headers=proj_headers, output=buf, timeout=timeout)
-        if resp.status == 200
+        status, body, hdrs = _auth_request_with_fallback(proj_url, "GET", proj_headers, timeout)
+        if status == 200
+            jsess = _extract_jsession_from_headers(hdrs)
+            !isempty(jsess) && _store_jsession!(creds, jsess)
             return (true, "Token valid")
-        elseif resp.status == 401
-            return (false, "Token expired or unauthorized (HTTP 401)")
-        elseif resp.status == 403
+        elseif status == 401
+            _trip_auth_401_backoff!(creds)
+            return (false, _format_401_message(body))
+        elseif status == 403
             return (false, "Access forbidden (HTTP 403)")
         else
-            return (false, "Server returned HTTP $(resp.status)")
+            return (false, "Server returned HTTP $status")
         end
     catch e
         return (false, "Connection error: $(sprint(showerror, e))")
@@ -304,13 +503,11 @@ function issue_token_from_userpass(
     ]
 
     try
-        buf = IOBuffer()
-        resp = Downloads.request(issue_url; method="POST", headers=headers, output=buf, timeout=timeout)
-        if resp.status != 200
-            return (nothing, "Failed to issue token: HTTP $(resp.status)")
+        status, body, hdrs = _auth_request_with_fallback(issue_url, "POST", headers, Float64(max(timeout, 15.0)))
+        if status != 200
+            return (nothing, status == 401 ? _format_401_message(body) : "Failed to issue token: HTTP $status")
         end
 
-        body = String(take!(buf))
         data = JSON.parse(body)
         alias = get(data, "alias", "")
         secret = get(data, "secret", "")
@@ -332,9 +529,11 @@ function issue_token_from_userpass(
             username = user_str
         )
         save_cached_credentials(creds)
+        jsess = _extract_jsession_from_headers(hdrs)
+        !isempty(jsess) && _store_jsession!(creds, jsess)
         return (creds, "Token issued successfully (valid for $(round(exp_sec/3600, digits=1)) hours)")
     catch e
-        return (nothing, "Error issuing token: $(sprint(showerror, e))")
+        return (nothing, "Connection error: $(sprint(showerror, e))")
     end
 end
 
@@ -347,7 +546,7 @@ Executes the "verify-first" check:
 3. If valid, returns `(true, creds, "Valid")`.
 4. If missing or invalid, returns `(false, creds_or_nothing, reason)`.
 """
-function auto_verify_credentials(; timeout::Float64=5.0)::Tuple{Bool, Union{XnatCredentials, Nothing}, String}
+function auto_verify_credentials(; timeout::Float64=12.0)::Tuple{Bool, Union{XnatCredentials, Nothing}, String}
     creds = load_cached_credentials()
     if creds === nothing
         return (false, nothing, "No stored credentials found")
@@ -363,7 +562,7 @@ function auto_verify_credentials(; timeout::Float64=5.0)::Tuple{Bool, Union{Xnat
     if ok
         return (true, creds, "Authenticated")
     else
-        if occursin("401", msg)
+        if occursin("401", msg) && !occursin("max XNAT sessions", msg) && !occursin("locked", msg)
             clear_cached_credentials()
         end
         return (false, creds, msg)

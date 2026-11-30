@@ -19,11 +19,13 @@ export reactToWindowing, reactToPaintVal, reactToSyncLesion, reactToChangeBrushS
 export reactToChangeTimePoint, reactToSetTimePoint, reactToToggleLesion, reactToRefreshList
 export reactToAddAutoPet, reactToAIInferenceResult, reactToSyncMissing, reactToGenManual, reactToHeatGDTHold
 export reactToHeatGDTStart, reactToHeatGDTTick, reactToHeatGDTStop, reactToHeatGDTPosthocSize
-export reactToHeatGDTDilationChange, reactToHeatGDTSmoothingChange
+export reactToHeatGDTDilationChange, reactToHeatGDTSmoothingChange, reactToHeatGDTSliderScroll
+export heatgdt_posthoc_size_offset, is_heatgdt_mode_active
+export UndoStack
 export reactToMapLink, reactToAutoRunPreprocess, reactToRunPreprocess, reactToShowBoneMask, reactToShowMaskLayer, reactToSaveMRB, _anatomy_active
 export register_h5_mask_saver!, mark_tp_mask_dirty!, save_tp_mask_to_h5, flush_all_dirty_masks!, dirty_mask_tps
 export _clinical_phase, get_clinical_phase, set_clinical_phase!, _phase_display_name
-export reactToEditMode, reactToViewMode, reactToSetTPFirst, reactToSetTPLast, reactToToggleMaskVisibility, reactToShowOnlyPET, reactToShowOnlyCT, reactToToggleSyncScroll, reactToToggleHeatGDTMode, reactToOneShotHeatGDT, reactToZoomToFit
+export reactToEditMode, reactToViewMode, reactToSetTPFirst, reactToSetTPLast, reactToToggleMaskVisibility, reactToShowOnlyPET, reactToShowOnlyCT, reactToToggleSyncScroll, reactToToggleHeatGDTMode, reactToOneShotHeatGDT, reactToSwitchHeatGDTEdgeMode, reactToCycleHeatGDTEdgeMode, reactToZoomToFit
 export heatgdt_one_click_mode, toggle_heatgdt_one_click_mode!, execute_one_click_heatgdt!
 export mri_compare_mode, mri_compare_tps, mri_compare_plane, get_mri_comparison_tps
 export mri_main_multimodal_mode, reactToToggleMRIMultimodal, sync_mri_mask_across_modalities!
@@ -295,16 +297,230 @@ const HEAT_TICK_MIN_INTERVAL_S = 0.05                  # Baseline 50ms interval 
 const HEAT_DISPLAY_RAMP_START = 0.5f0                  # Start display threshold (only show very hot center)
 const HEAT_DISPLAY_RAMP_RATE  = Ref{Float32}(12.0f0)   # Speed slider value (0.2 .. 25.0)
 const heatgdt_steps_per_frame = Ref{Int}(5)            # Diffusion steps per frame refresh (1 .. 20)
+const _present_frame_callback = Ref{Union{Nothing, Function}}(nothing)
+const _posthoc_cache_gen = Ref{Int}(0)
+const _wand_stroke_box_min = Ref{NTuple{3, Int}}((typemax(Int), typemax(Int), typemax(Int)))
+const _wand_stroke_box_max = Ref{NTuple{3, Int}}((0, 0, 0))
 
-"""Compute minimum interval (seconds) between Wand ticks from `HEAT_DISPLAY_RAMP_RATE[]`."""
+"""Compute minimum interval (seconds) between Wand ticks from `HEAT_DISPLAY_RAMP_RATE[]` (strictly monotonic, always >= ~12.5Hz)."""
 @inline function _current_heat_tick_interval()::Float64
     spd = clamp(Float64(HEAT_DISPLAY_RAMP_RATE[]), 0.2, 25.0)
-    return clamp(0.60 / spd, 0.024, 1.50)
+    return clamp(0.08 / (1.0 + 0.1 * spd), 0.018, 0.08)
+end
+
+@inline function _wand_initial_steps(K_target::Int)::Int
+    base = clamp(heatgdt_steps_per_frame[], 1, 20)
+    return min(max(1, K_target), max(base, 12))
+end
+
+@inline function _wand_steps_per_tick(total_steps::Int, max_wand_steps::Int)::Int
+    remaining = max(0, max_wand_steps - total_steps)
+    remaining <= 0 && return 0
+    base = clamp(heatgdt_steps_per_frame[], 1, 20)
+    spd = clamp(Float64(HEAT_DISPLAY_RAMP_RATE[]), 0.2, 25.0)
+    spd_scale = clamp(sqrt(spd / 12.0), 0.45, 1.8)
+    accel = total_steps < 30 ? 1.5 : 1.0
+    return min(remaining, max(1, round(Int, base * spd_scale * accel)))
+end
+
+function prewarm_heatgdt!(heat_state, vk_ctx, diff_vol; dummy_tex=nothing)
+    try
+        if diff_vol !== nothing
+            w, h, d = size(diff_vol)
+            cx = clamp(div(w, 2), 1, w)
+            cy = clamp(div(h, 2), 1, h)
+            cz = clamp(div(d, 2), 1, d)
+            sp = (1.0, 1.0, 1.0)
+            _compute_heat_edge_controls(diff_vol, cx, cy, cz, 40, sp)
+            _compute_heat_edge_controls(diff_vol, cx, cy, cz, 40, sp; keep_K=true)
+        end
+        HDS = VulkanHeatDiffusion.HeatDiffusionState
+        SP = Tuple{Float64, Float64, Float64}
+        EP12 = NTuple{12, Float32}
+        EP4 = NTuple{4, Float32}
+        VSD = Vector{StateDataFields}
+        SRT = Vector{VulkanHeatDiffusion.SliceRenderTarget}
+        precompile(reactToHeatGDTStart, (MakieEvents.HeatGDTStartEvent, VSD))
+        precompile(reactToHeatGDTTick, (MakieEvents.HeatGDTTickEvent, VSD))
+        precompile(reactToHeatGDTStop, (MakieEvents.HeatGDTStopEvent, VSD))
+        precompile(reactToHeatGDTPosthocSize, (MakieEvents.HeatGDTPosthocSizeEvent, VSD))
+        precompile(execute_one_click_heatgdt!, (VSD, Int, Int, Int))
+        precompile(_collect_heatgdt_slice_targets, (VSD, NTuple{3, Int}, NTuple{3, Int}))
+        precompile(_sync_heatgdt_display_slices_mem!, (VSD, Vector{Int}, Array{Int16, 3}, String))
+        precompile(_sync_heatgdt_mask_state!, (VSD, Array{Int16, 3}, Int, HDS))
+        precompile(_compute_heat_edge_controls, (Array{Float32, 3}, Int, Int, Int, Int, SP))
+        precompile(_maybe_auto_set_pet_dilation!, (HDS, Array{Float32, 3}, Array{Float32, 3}, Int, Int, Int, EP12))
+        precompile(_maybe_auto_set_pet_dilation!, (HDS, Array{Float32, 3}, Nothing, Int, Int, Int, EP12))
+        precompile(_maybe_auto_set_pet_dilation!, (HDS, Array{Float32, 3}, Nothing, Int, Int, Int, EP4))
+        precompile(_capture_heatgdt_undo_state, (HDS, typeof(vk_ctx)))
+        precompile(_push_mask_box_undo!, (String, Int, Int, Bool, Array{Int16, 3}, CartesianIndex{3}, CartesianIndex{3}, Array{Int16, 3}, VSD))
+        precompile(_kick_posthoc_rank_cache_async!, (Array{Float32, 3}, Array{Int16, 3}, NTuple{3, Int}, NTuple{3, Int}, Int16, NTuple{3, Int}, SP))
+        precompile(_build_posthoc_rank_cache, (Array{Float32, 3}, BitArray{3}, CartesianIndex{3}, CartesianIndex{3}, NTuple{3, Int}, SP))
+        precompile(flush_posthoc_finalize!, ())
+        precompile(mark_tp_mask_dirty!, (Int,))
+        precompile(mark_expert_edit!, (Int,))
+        precompile(invalidate_and_recompute_lesion_metrics_async!, (Int, Int, Array{Int16, 3}))
+        precompile(VulkanHeatDiffusion.apply_box_mask_to_segvol!, (HDS, Array{Int16, 3}, Int16))
+        precompile(VulkanHeatDiffusion.apply_box_mask_to_segvol!, (HDS, Array{Int8, 3}, Int8))
+        precompile(VulkanHeatDiffusion.seed_and_step_and_render!, (HDS, typeof(vk_ctx), Int, Int, Int, Int, SRT, UInt32))
+        precompile(VulkanHeatDiffusion.step_and_render!, (HDS, typeof(vk_ctx), Int, SRT, UInt32))
+        precompile(VulkanHeatDiffusion.render_slices_to_textures!, (HDS, typeof(vk_ctx), SRT, UInt32))
+        try
+            LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
+            precompile(LER.get_pending_event_count, (Int, Int))
+            precompile(LER.record_heatgdt_event!, (Int, Int, NTuple{3, Int}, Array{Int16, 3}))
+            precompile(LER.record_posthoc_event!, (Int, Int, String, Array{Int16, 3}))
+        catch; end
+        _build_posthoc_rank_cache(
+            fill(0.5f0, 3, 3, 3), trues(3, 3, 3),
+            CartesianIndex(1, 1, 1), CartesianIndex(3, 3, 3),
+            (2, 2, 2), (1.0, 1.0, 1.0)
+        )
+
+        # Live lightweight end-to-end handler dry run so dynamic dispatches inside handlers compile on startup
+        if dummy_tex !== nothing && heat_state !== nothing && vk_ctx !== nothing && diff_vol !== nothing
+            w, h, d = size(diff_vol)
+            romcad = parentmodule(@__MODULE__).ReactOnMouseClickAndDrag
+            old_tp = current_tp_index[]
+            old_id = current_active_lesion_id[]
+            old_K = heatgdt_K[]
+            old_theta = heatgdt_theta[]
+            old_1c = heatgdt_one_click_mode[]
+            old_pos = current_viewer_position[]
+            old_dil = heatgdt_dilation[]
+            old_auto_dil = heatgdt_auto_dilation_active[]
+            old_active = _vk_heat_active[]
+            old_seed = _vk_heat_seed[]
+            old_steps = _vk_heat_total_steps[]
+            old_last_sv = HEAT_GDT_LAST_SEG_VOL[]
+            old_last_id = HEAT_GDT_LAST_TARGET_ID[]
+            old_ph_off = heatgdt_posthoc_size_offset[]
+            old_rc = _heatgdt_posthoc_rank_cache[]
+            old_btn = romcad.is_left_button_down[]
+            old_cb = _present_frame_callback[]
+            old_ch = main_event_channel[]
+            old_hs = _vk_heat_state[]
+            old_hc = _vk_heat_ctx[]
+            old_undo_n = lock(UndoStack._undo_lock) do; length(UndoStack._undo_stack); end
+            old_bmin = isassigned(HEAT_GDT_UNDO_BOX_MIN) ? HEAT_GDT_UNDO_BOX_MIN[] : nothing
+            old_bmax = isassigned(HEAT_GDT_UNDO_BOX_MAX) ? HEAT_GDT_UNDO_BOX_MAX[] : nothing
+            old_ulbl = isassigned(HEAT_GDT_UNDO_LABELS) ? HEAT_GDT_UNDO_LABELS[] : nothing
+            try
+                _vk_heat_state[] = heat_state
+                _vk_heat_ctx[] = vk_ctx
+                main_event_channel[] = nothing
+                _present_frame_callback[] = () -> nothing
+                current_tp_index[] = -9999
+                current_active_lesion_id[] = 1
+                heatgdt_K[] = 1
+                heatgdt_theta[] = 0.001f0
+                heatgdt_dilation[] = 0
+                heatgdt_auto_dilation_active[] = false
+
+                # Allocate uninitialized Array{Int16,3} (calloc/mmap lazy pages) and zero only tiny corner box
+                seg_w = Array{Int16, 3}(undef, w, h, d)
+                bx, by, bz = min(w, 20), min(h, 20), min(d, 20)
+                @views seg_w[1:bx, 1:by, 1:bz] .= 0
+                dat_m = DispUtils.StructsManag.ThreeDimRawDat{Int16}(type=Int16, name="Mask", dat=seg_w)
+                dims_w = DispUtils.StructsManag.DataToScrollDims(voxelSize=(1.0, 1.0, 1.0))
+                sdat_w = DispUtils.StructsManag.FullScrollableDat(dataToScroll=[dat_m], dataToScrollDims=dims_w)
+                disp_w = DispUtils.StructsManag.forDisplayObjects()
+                disp_w.vulkanTextures = [dummy_tex]
+                calc_w = DispUtils.StructsManag.CalcDimsStruct()
+                calc_w.mainQuadVertSize = 6
+                calc_w.mainImageQuadVert = Float32[1.0f0; zeros(Float32, 31)]
+                st_w = StateDataFields(
+                    onScrollData=sdat_w,
+                    mainForDisplayObjects=disp_w,
+                    currentlyDispDat=DispUtils.StructsManag.SingleSliceDat(sliceNumber=1),
+                    currentDisplayedSlice=1,
+                    calcDimsStruct=calc_w,
+                    valueForMasToSet=DispUtils.StructsManag.valueForMasToSetStruct(is_painting_active=true)
+                )
+                states_w = [st_w]
+                sx, sy, sz = min(2, w), min(2, h), min(2, d)
+                current_viewer_position[] = CartesianIndex(sx, sy, sz)
+
+                # 1-Click handler dry run
+                heatgdt_one_click_mode[] = true
+                reactToHeatGDTStart(MakieEvents.HeatGDTStartEvent(0, 0, 256, 256, 1), states_w)
+
+                # Wand Start -> debounced Tick -> Hold Tick -> Drag Tick -> Stop -> Post-Hoc dry run
+                heatgdt_one_click_mode[] = false
+                romcad.is_left_button_down[] = true
+                reactToHeatGDTStart(MakieEvents.HeatGDTStartEvent(0, 0, 256, 256, 1), states_w)
+                reactToHeatGDTTick(MakieEvents.HeatGDTTickEvent(), states_w)
+                _vk_heat_last_dispatch[] = 0.0
+                reactToHeatGDTTick(MakieEvents.HeatGDTTickEvent(), states_w)
+                current_viewer_position[] = CartesianIndex(min(w, sx + 3), sy, sz)
+                _vk_heat_last_dispatch[] = 0.0
+                reactToHeatGDTTick(MakieEvents.HeatGDTTickEvent(), states_w)
+                reactToHeatGDTStop(MakieEvents.HeatGDTStopEvent(1), states_w)
+                reactToHeatGDTPosthocSize(MakieEvents.HeatGDTPosthocSizeEvent(-0.5), states_w)
+            finally
+                _vk_heat_active[] = false
+                _posthoc_cache_gen[] += 1
+                lock(_POSTHOC_FINALIZE_LOCK) do
+                    t = _POSTHOC_FINALIZE_TIMER[]
+                    if t !== nothing
+                        try; close(t); catch; end
+                        _POSTHOC_FINALIZE_TIMER[] = nothing
+                    end
+                    _POSTHOC_FINALIZE_PENDING[] = nothing
+                end
+                lock(UndoStack._undo_lock) do
+                    while length(UndoStack._undo_stack) > old_undo_n
+                        pop!(UndoStack._undo_stack)
+                    end
+                end
+                current_tp_index[] = old_tp
+                current_active_lesion_id[] = old_id
+                heatgdt_K[] = old_K
+                heatgdt_theta[] = old_theta
+                heatgdt_one_click_mode[] = old_1c
+                current_viewer_position[] = old_pos
+                heatgdt_dilation[] = old_dil
+                heatgdt_auto_dilation_active[] = old_auto_dil
+                _vk_heat_active[] = old_active
+                _vk_heat_seed[] = old_seed
+                _vk_heat_total_steps[] = old_steps
+                HEAT_GDT_LAST_SEG_VOL[] = old_last_sv
+                HEAT_GDT_LAST_TARGET_ID[] = old_last_id
+                heatgdt_posthoc_size_offset[] = old_ph_off
+                _heatgdt_posthoc_rank_cache[] = old_rc
+                romcad.is_left_button_down[] = old_btn
+                _present_frame_callback[] = old_cb
+                main_event_channel[] = old_ch
+                _vk_heat_state[] = old_hs
+                _vk_heat_ctx[] = old_hc
+                if old_bmin !== nothing; HEAT_GDT_UNDO_BOX_MIN[] = old_bmin; end
+                if old_bmax !== nothing; HEAT_GDT_UNDO_BOX_MAX[] = old_bmax; end
+                if old_ulbl !== nothing; HEAT_GDT_UNDO_LABELS[] = old_ulbl; end
+            end
+        end
+    catch e
+        @debug "[Heat-GDT] prewarm_heatgdt! non-fatal error: $e"
+    end
+    return nothing
 end
 
 """Compute post-hoc commit threshold from `base_theta` and inverted `Size ±` slider (`-` = smaller, `+` = larger)."""
 @inline function _compute_posthoc_theta(base_theta::Real, slider_val::Real)::Float32
     return clamp(Float32(Float64(base_theta) * (10.0 ^ (-Float64(slider_val) / 3.0))), 1.0f-6, 0.98f0)
+end
+const heatgdt_posthoc_size_offset = Observable{Float64}(0.0)
+
+function is_heatgdt_mode_active()::Bool
+    try
+        romcad = parentmodule(@__MODULE__).ReactOnMouseClickAndDrag
+        return romcad._heatgdt_mode_active[]
+    catch
+        try
+            romcad = parentmodule(parentmodule(@__MODULE__)).ReactOnMouseClickAndDrag
+            return romcad._heatgdt_mode_active[]
+        catch; end
+    end
+    return false
 end
 # ── Final Commit Threshold ──
 # When the user releases the mouse, the GPU heat tensor is thresholded at this value
@@ -318,6 +534,515 @@ const HEAT_GDT_UNDO_BOX_MIN = Ref{CartesianIndex{3}}()
 const HEAT_GDT_UNDO_BOX_MAX = Ref{CartesianIndex{3}}()
 const HEAT_GDT_LAST_SEG_VOL = Ref{Any}(nothing)
 const HEAT_GDT_LAST_TARGET_ID = Ref{UInt16}(0)
+
+struct HeatGDTPosthocRankCache
+    box_min::CartesianIndex{3}
+    box_max::CartesianIndex{3}
+    bw::Int
+    bh::Int
+    bd::Int
+    n0::Int
+    inner_order::Vector{Int32}   # Length N0: ordered from seed (1) outward to full committed mask (N0)
+    outer_order::Vector{Int32}   # Remaining box voxels ordered by descending heat / nearest seed
+    u_box::Array{Float32, 3}
+    seed_xyz::NTuple{3, Int}
+    spacing::NTuple{3, Float64}
+end
+
+const _heatgdt_posthoc_rank_cache = Ref{Union{Nothing, HeatGDTPosthocRankCache}}(nothing)
+const _pending_brush_finalizer = Ref{Union{Nothing, Function}}(nothing)
+
+struct _HeatGDTUndoState
+    seg_vol::Any
+    target_id::UInt16
+    box_min::CartesianIndex{3}
+    box_max::CartesianIndex{3}
+    undo_labels::Array{UInt16, 3}
+    rank_cache::Union{Nothing, HeatGDTPosthocRankCache}
+    last_theta::Float32
+    commit_theta::Float32
+    last_display_theta::Float32
+    last_K::Int
+    last_spacing::NTuple{3, Float64}
+    posthoc_offset::Float64
+    dilation::Int
+    smoothing::Float32
+    u_box::Union{Nothing, Array{Float32, 3}}
+    seed_xyz::NTuple{3, Int}
+    s_boost::Float32
+    edge_params::NTuple{12, Float32}
+    accumulated_steps::Int
+    gpu_undo_matches::Bool
+end
+
+const _wand_pre_snapshot = Ref{Union{Nothing, _HeatGDTUndoState}}(nothing)
+const _wand_pre_voxels = Dict{CartesianIndex{3}, Int16}()
+const _wand_gpu_backed = Ref{Bool}(false)
+const _wand_tp_idx = Ref{Int}(0)
+const _wand_active_id = Ref{Int}(0)
+
+function _active_tp_for_mask_edit(stateObjects::Vector{StateDataFields})::Int
+    if mri_main_multimodal_mode[] && !isempty(stateObjects)
+        p_act = current_hovered_panel[]
+        if p_act in (1, 2, 3, 4) && p_act <= length(stateObjects) && stateObjects[p_act].onScrollData.currentTpIndex >= 0
+            return stateObjects[p_act].onScrollData.currentTpIndex
+        end
+    end
+    return current_tp_index[] > 0 ? current_tp_index[] : current_tp_index[]
+end
+
+function _wand_record_box_pre_voxels!(seg_vol, box_min, box_max)
+    seg_vol === nothing && return
+    w, h, d = size(seg_vol)
+    x0 = clamp(box_min[1], 1, w); x1 = clamp(box_max[1], x0, w)
+    y0 = clamp(box_min[2], 1, h); y1 = clamp(box_max[2], y0, h)
+    z0 = clamp(box_min[3], 1, d); z1 = clamp(box_max[3], z0, d)
+    @inbounds for z in z0:z1, y in y0:y1, x in x0:x1
+        c = CartesianIndex(x, y, z)
+        if !haskey(_wand_pre_voxels, c)
+            _wand_pre_voxels[c] = Int16(round(Int, seg_vol[c]))
+        end
+    end
+end
+
+function _capture_heatgdt_undo_state(heat_state, vk_ctx; gpu_backed_for_next::Bool=false)::Union{Nothing, _HeatGDTUndoState}
+    if HEAT_GDT_LAST_SEG_VOL[] === nothing || !isassigned(HEAT_GDT_UNDO_LABELS) ||
+       !isassigned(HEAT_GDT_UNDO_BOX_MIN) || !isassigned(HEAT_GDT_UNDO_BOX_MAX)
+        return nothing
+    end
+    rc = _heatgdt_posthoc_rank_cache[]
+    u_box_snap = if rc !== nothing
+        copy(rc.u_box)
+    elseif heat_state !== nothing && vk_ctx !== nothing && heat_state.is_initialized && heat_state.accumulated_steps > 0
+        try
+            VulkanHeatDiffusion.read_heat_box_to_cpu(heat_state, vk_ctx)
+        catch
+            nothing
+        end
+    else
+        nothing
+    end
+    seed_xyz = if rc !== nothing
+        rc.seed_xyz
+    elseif heat_state !== nothing
+        (heat_state.seed_x, heat_state.seed_y, heat_state.seed_z)
+    else
+        (0, 0, 0)
+    end
+    s_boost = heat_state !== nothing ? heat_state.current_s_boost : 1.0f0
+    ep = heat_state !== nothing ? heat_state.current_edge_params : (0.20f0, 0.20f0, 0.20f0, 0.20f0, 0.20f0, 0.20f0, 0.05f0, 0.85f0, 12.0f0, 1.0f0, 0.0f0, 0.0f0)
+    steps = heat_state !== nothing ? heat_state.accumulated_steps : max(1, HEAT_GDT_LAST_K[])
+    return _HeatGDTUndoState(
+        HEAT_GDT_LAST_SEG_VOL[],
+        HEAT_GDT_LAST_TARGET_ID[],
+        HEAT_GDT_UNDO_BOX_MIN[],
+        HEAT_GDT_UNDO_BOX_MAX[],
+        copy(HEAT_GDT_UNDO_LABELS[]),
+        rc,
+        HEAT_GDT_LAST_THETA[],
+        HEAT_GDT_COMMIT_THETA[],
+        HEAT_GDT_LAST_DISPLAY_THETA[],
+        HEAT_GDT_LAST_K[],
+        HEAT_GDT_LAST_SPACING[],
+        Float64(heatgdt_posthoc_size_offset[]),
+        Int(heatgdt_dilation[]),
+        Float32(heatgdt_smoothing_sigma[]),
+        u_box_snap,
+        seed_xyz,
+        s_boost,
+        ep,
+        steps,
+        gpu_backed_for_next
+    )
+end
+
+function _restore_heatgdt_undo_state!(prev::Union{Nothing, _HeatGDTUndoState}, stateObjects::Vector{StateDataFields})
+    heat_state = _vk_heat_state[]
+    vk_ctx = _vk_heat_ctx[]
+    if prev === nothing
+        _heatgdt_posthoc_rank_cache[] = nothing
+        HEAT_GDT_LAST_SEG_VOL[] = nothing
+        HEAT_GDT_LAST_TARGET_ID[] = UInt16(0)
+        HEAT_GDT_COMMIT_THETA[] = heatgdt_theta[]
+        HEAT_GDT_LAST_THETA[] = heatgdt_theta[]
+        HEAT_GDT_LAST_DISPLAY_THETA[] = HEAT_DISPLAY_RAMP_START
+        if abs(Float64(heatgdt_posthoc_size_offset[])) > 1.0e-6
+            heatgdt_posthoc_size_offset[] = 0.0
+        end
+        if heat_state !== nothing
+            heat_state.has_gpu_undo_snapshot = false
+            heat_state.accumulated_steps = 0
+        end
+        return
+    end
+
+    HEAT_GDT_LAST_SEG_VOL[] = prev.seg_vol
+    HEAT_GDT_LAST_TARGET_ID[] = prev.target_id
+    HEAT_GDT_UNDO_BOX_MIN[] = prev.box_min
+    HEAT_GDT_UNDO_BOX_MAX[] = prev.box_max
+    HEAT_GDT_UNDO_LABELS[] = copy(prev.undo_labels)
+    _heatgdt_posthoc_rank_cache[] = prev.rank_cache
+    HEAT_GDT_LAST_THETA[] = prev.last_theta
+    HEAT_GDT_COMMIT_THETA[] = prev.commit_theta
+    HEAT_GDT_LAST_DISPLAY_THETA[] = prev.last_display_theta
+    HEAT_GDT_LAST_K[] = prev.last_K
+    HEAT_GDT_LAST_SPACING[] = prev.last_spacing
+
+    if abs(Float64(heatgdt_posthoc_size_offset[]) - prev.posthoc_offset) > 1.0e-6
+        heatgdt_posthoc_size_offset[] = prev.posthoc_offset
+    end
+    if Int(heatgdt_dilation[]) != prev.dilation
+        heatgdt_dilation[] = prev.dilation
+    end
+    if abs(Float32(heatgdt_smoothing_sigma[]) - prev.smoothing) > 1.0f-4
+        heatgdt_smoothing_sigma[] = prev.smoothing
+    end
+
+    if heat_state !== nothing && vk_ctx !== nothing && heat_state.is_initialized
+        bmin_t = (prev.box_min[1], prev.box_min[2], prev.box_min[3])
+        bmax_t = (prev.box_max[1], prev.box_max[2], prev.box_max[3])
+        restored_gpu = false
+        if prev.gpu_undo_matches && heat_state.has_gpu_undo_snapshot
+            restored_gpu = VulkanHeatDiffusion.restore_heat_state_gpu!(heat_state, vk_ctx; theta=prev.commit_theta)
+        end
+        if !restored_gpu && prev.u_box !== nothing && prev.seed_xyz[1] > 0
+            VulkanHeatDiffusion.upload_heat_box_to_gpu!(
+                heat_state, vk_ctx, prev.u_box, bmin_t, bmax_t;
+                seed_xyz=prev.seed_xyz, spacing=prev.last_spacing,
+                s_boost=prev.s_boost, edge_params=prev.edge_params,
+                dilation_radius=prev.dilation,
+                accumulated_steps=max(1, prev.accumulated_steps),
+                theta=prev.commit_theta
+            )
+        end
+        if abs(heat_state.current_smoothing_sigma - prev.smoothing) > 0.01f0 && heat_state.diffusivity_uploaded
+            VulkanHeatDiffusion.apply_gaussian_smoothing!(heat_state, vk_ctx, prev.smoothing)
+        end
+    end
+end
+
+function _write_mask_val!(arr::AbstractArray{T, 3}, idx::CartesianIndex{3}, val::Int16) where {T}
+    @inbounds if T == Int8
+        arr[idx] = Int8(clamp(val, Int16(-128), Int16(127)))
+    elseif T <: Unsigned
+        arr[idx] = T(max(Int16(0), val))
+    elseif T <: AbstractFloat
+        arr[idx] = T(val)
+    else
+        arr[idx] = T(val)
+    end
+end
+
+function _sync_mask_box_or_coords!(vol3d::AbstractArray{T, 3}, box_min::Union{Nothing, CartesianIndex{3}},
+                                  box_max::Union{Nothing, CartesianIndex{3}},
+                                  pre_vals_box::Union{Nothing, Array{Int16, 3}},
+                                  sparse_changes::Union{Nothing, Vector{Tuple{CartesianIndex{3}, Int16}}}) where {T}
+    if sparse_changes !== nothing
+        @inbounds for (c, v) in sparse_changes
+            checkbounds(Bool, vol3d, c) && _write_mask_val!(vol3d, c, v)
+        end
+    elseif box_min !== nothing && box_max !== nothing && pre_vals_box !== nothing
+        x0, y0, z0 = box_min[1], box_min[2], box_min[3]
+        x1, y1, z1 = box_max[1], box_max[2], box_max[3]
+        @inbounds for kz in 1:(z1 - z0 + 1), ky in 1:(y1 - y0 + 1), kx in 1:(x1 - x0 + 1)
+            c = CartesianIndex(x0 + kx - 1, y0 + ky - 1, z0 + kz - 1)
+            checkbounds(Bool, vol3d, c) && _write_mask_val!(vol3d, c, pre_vals_box[kx, ky, kz])
+        end
+    end
+end
+
+function _apply_mask_undo_patch!(
+    tp_idx::Int,
+    target_id::Int,
+    is_anatomy::Bool,
+    seg_vol_fallback,
+    stateObjects::Vector{StateDataFields};
+    box_min::Union{Nothing, CartesianIndex{3}}=nothing,
+    box_max::Union{Nothing, CartesianIndex{3}}=nothing,
+    pre_vals_box::Union{Nothing, Array{Int16, 3}}=nothing,
+    sparse_changes::Union{Nothing, Vector{Tuple{CartesianIndex{3}, Int16}}}=nothing,
+    heat_prev::Union{Nothing, _HeatGDTUndoState}=nothing,
+    restore_heat::Bool=false,
+    revert_recorder::Bool=true,
+    recorder_target_events::Int=-1,
+    description::String=""
+)
+    entry = lock(_tp_cache_lock) do
+        haskey(tp_data_cache, tp_idx) ? tp_data_cache[tp_idx] : nothing
+    end
+
+    canonical_vol = seg_vol_fallback
+    if entry !== nothing
+        if is_anatomy
+            if entry.anat_i16 !== nothing
+                _sync_mask_box_or_coords!(entry.anat_i16, box_min, box_max, pre_vals_box, sparse_changes)
+                canonical_vol = entry.anat_i16
+            end
+            if entry.anatomy !== nothing && entry.anatomy !== entry.anat_i16
+                _sync_mask_box_or_coords!(entry.anatomy, box_min, box_max, pre_vals_box, sparse_changes)
+                canonical_vol === nothing && (canonical_vol = entry.anatomy)
+            end
+            mark_tp_anatomy_dirty!(tp_idx)
+        else
+            if entry.mask_i16 !== nothing
+                _sync_mask_box_or_coords!(entry.mask_i16, box_min, box_max, pre_vals_box, sparse_changes)
+                canonical_vol = entry.mask_i16
+            end
+            if entry.mask !== nothing && entry.mask !== entry.mask_i16
+                _sync_mask_box_or_coords!(entry.mask, box_min, box_max, pre_vals_box, sparse_changes)
+                canonical_vol === nothing && (canonical_vol = entry.mask)
+            end
+            mark_tp_mask_dirty!(tp_idx)
+        end
+    end
+
+    # Also patch seg_vol_fallback if distinct, plus any panel dataToScroll array for this TP
+    touched_ids = UInt[]
+    if canonical_vol !== nothing
+        push!(touched_ids, objectid(canonical_vol))
+    end
+    if seg_vol_fallback !== nothing && !(objectid(seg_vol_fallback) in touched_ids)
+        _sync_mask_box_or_coords!(seg_vol_fallback, box_min, box_max, pre_vals_box, sparse_changes)
+        push!(touched_ids, objectid(seg_vol_fallback))
+        canonical_vol === nothing && (canonical_vol = seg_vol_fallback)
+    end
+    target_names = is_anatomy ? ("Anatomy",) : ("Mask", "segmentation", "manualModif")
+    for (pi, st) in enumerate(stateObjects)
+        p_tp = (compare_mode[] && pi in (5, 6, 7, 8, 9)) ? compare_right_tp[] : current_tp_index[]
+        if mri_main_multimodal_mode[] && pi in (1, 2, 3, 4) && st.onScrollData.currentTpIndex >= 0
+            p_tp = st.onScrollData.currentTpIndex
+        end
+        p_tp == tp_idx || continue
+        for dat in st.onScrollData.dataToScroll
+            if dat.name in target_names && !(objectid(dat.dat) in touched_ids)
+                _sync_mask_box_or_coords!(dat.dat, box_min, box_max, pre_vals_box, sparse_changes)
+                push!(touched_ids, objectid(dat.dat))
+                canonical_vol === nothing && (canonical_vol = dat.dat)
+            end
+        end
+    end
+
+    if restore_heat
+        _restore_heatgdt_undo_state!(heat_prev, stateObjects)
+    end
+
+    if !is_anatomy && revert_recorder && canonical_vol !== nothing && target_id > 0
+        try
+            LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
+            if recorder_target_events >= 0
+                LER.rollback_events_to!(tp_idx, target_id, recorder_target_events, canonical_vol)
+            else
+                LER.undo_last_event!(tp_idx, target_id, canonical_vol)
+            end
+        catch; end
+    end
+
+    if !is_anatomy && (tp_idx in mri_compare_tps || mri_main_multimodal_mode[] || mri_compare_mode[])
+        bbox_sync = if box_min !== nothing && box_max !== nothing
+            (box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3])
+        elseif sparse_changes !== nothing && !isempty(sparse_changes)
+            xs = [c[1][1] for c in sparse_changes]
+            ys = [c[1][2] for c in sparse_changes]
+            zs = [c[1][3] for c in sparse_changes]
+            (minimum(xs):maximum(xs), minimum(ys):maximum(ys), minimum(zs):maximum(zs))
+        else
+            nothing
+        end
+        if bbox_sync !== nothing
+            try; sync_mri_mask_across_modalities!(tp_idx, bbox_sync); catch; end
+        end
+    end
+
+    for (pi, st) in enumerate(stateObjects)
+        try
+            _force_texture_upload!(stateObjects, pi)
+            if st.mainForDisplayObjects.vulkanPipelineState !== nothing
+                st.mainForDisplayObjects.vulkanPipelineState.ubo_dirty = true
+            end
+        catch
+            st.isSliceChanged = true
+        end
+    end
+
+    if target_id > 0 && canonical_vol !== nothing
+        _invalidate_lesion_caches(target_id)
+        try
+            invalidate_and_recompute_lesion_metrics_async!(target_id, tp_idx, canonical_vol)
+        catch; end
+    end
+
+    try
+        LMW = _get_lmw()
+        if LMW !== nothing
+            LMW.request_autosave(skip_dictation=true)
+        end
+    catch; end
+
+    if !isempty(description)
+        try
+            set_ai_status!("[Undo] Reverted: $description")
+        catch; end
+    end
+end
+
+function _push_mask_box_undo!(desc::String, tp_idx::Int, target_id::Int, is_anatomy::Bool,
+                              seg_vol, box_min::CartesianIndex{3}, box_max::CartesianIndex{3},
+                              pre_vals_box::Array{Int16, 3}, stateObjects::Vector{StateDataFields};
+                              heat_prev::Union{Nothing, _HeatGDTUndoState}=nothing,
+                              restore_heat::Bool=false, revert_recorder::Bool=true,
+                              group_key::Any=nothing, coalesce_window_s::Float64=1.0,
+                              recorder_target_events::Int=-1)
+    undo_fn = function()
+        _apply_mask_undo_patch!(
+            tp_idx, target_id, is_anatomy, seg_vol, stateObjects;
+            box_min=box_min, box_max=box_max, pre_vals_box=pre_vals_box,
+            heat_prev=heat_prev, restore_heat=restore_heat,
+            revert_recorder=revert_recorder,
+            recorder_target_events=recorder_target_events,
+            description=desc
+        )
+    end
+    rec = UndoStack.UndoRecord(desc, undo_fn, time(), group_key)
+    if group_key !== nothing
+        UndoStack.push_or_coalesce_undo!(rec; coalesce_window_s=coalesce_window_s)
+    else
+        UndoStack.push_undo!(rec)
+    end
+end
+
+function push_mask_sparse_undo!(desc::String, tp_idx::Int, target_id::Int, is_anatomy::Bool,
+                                seg_vol, sparse_changes::Vector{Tuple{CartesianIndex{3}, Int16}},
+                                stateObjects::Vector{StateDataFields};
+                                revert_recorder::Bool=true)
+    isempty(sparse_changes) && return
+    undo_fn = function()
+        _apply_mask_undo_patch!(
+            tp_idx, target_id, is_anatomy, seg_vol, stateObjects;
+            sparse_changes=sparse_changes,
+            revert_recorder=revert_recorder, description=desc
+        )
+    end
+    UndoStack.push_undo!(UndoStack.UndoRecord(desc, undo_fn, time()))
+end
+
+function _build_posthoc_rank_cache(
+    u_box::Array{Float32, 3},
+    mask_box::AbstractArray{Bool, 3},
+    box_min::CartesianIndex{3},
+    box_max::CartesianIndex{3},
+    seed_xyz::NTuple{3, Int},
+    spacing::NTuple{3, Float64}
+)::HeatGDTPosthocRankCache
+    bw, bh, bd = size(u_box)
+    scx = clamp(seed_xyz[1] - box_min[1] + 1, 1, bw)
+    scy = clamp(seed_xyz[2] - box_min[2] + 1, 1, bh)
+    scz = clamp(seed_xyz[3] - box_min[3] + 1, 1, bd)
+    sx, sy, sz = spacing[1] > 0 ? spacing[1] : 1.0, spacing[2] > 0 ? spacing[2] : 1.0, spacing[3] > 0 ? spacing[3] : 1.0
+    seed_lin = Int32(scx + (scy - 1) * bw + (scz - 1) * bw * bh)
+
+    inner_keys = Tuple{Bool, Float32, Float64, Int32}[]
+    outer_keys = Tuple{Float32, Float64, Int32}[]
+    n_tot = bw * bh * bd
+    sizehint!(outer_keys, n_tot)
+
+    @inbounds for kz in 1:bd
+        dz2 = ((kz - scz) * sz)^2
+        for ky in 1:bh
+            dy2 = ((ky - scy) * sy)^2
+            for kx in 1:bw
+                lin = Int32(kx + (ky - 1) * bw + (kz - 1) * bw * bh)
+                d2 = ((kx - scx) * sx)^2 + dy2 + dz2
+                uval = u_box[lin]
+                if mask_box[lin]
+                    is_seed = (lin == seed_lin)
+                    push!(inner_keys, (is_seed, uval, -d2, lin))
+                else
+                    push!(outer_keys, (uval, -d2, lin))
+                end
+            end
+        end
+    end
+
+    # Exact seed first, then highest heat u, then closest to seed
+    sort!(inner_keys, by = x -> (x[1], x[2], x[3]), rev = true)
+    sort!(outer_keys, by = x -> (x[1], x[2]), rev = true)
+
+    inner_order = Int32[x[4] for x in inner_keys]
+    outer_order = Int32[x[3] for x in outer_keys]
+    return HeatGDTPosthocRankCache(
+        box_min, box_max, bw, bh, bd,
+        length(inner_order), inner_order, outer_order,
+        u_box, seed_xyz, spacing
+    )
+end
+
+@inline function _compute_posthoc_target_count(N0::Int, Nmax::Int, slider_val::Real)::Int
+    N0 <= 0 && return 0
+    s = Float64(slider_val)
+    R0 = cbrt(Float64(N0))
+    if s <= 0.0
+        t = clamp((10.0 + s) / 10.0, 0.0, 1.0)
+        R = 1.0 + (R0 - 1.0) * t
+        return clamp(round(Int, R^3), 1, N0)
+    else
+        t = clamp(s / 6.0, 0.0, 1.0)
+        Rmax = max(R0 * 2.0, R0 + 4.0)
+        R = R0 + (Rmax - R0) * t
+        return clamp(round(Int, R^3), N0, max(N0, Nmax))
+    end
+end
+
+function _apply_posthoc_rank_mask!(
+    seg_vol::AbstractArray{T, 3},
+    undo_labels::AbstractArray{<:Integer, 3},
+    rc::HeatGDTPosthocRankCache,
+    target_n::Int,
+    label_val::T
+)::Int where {T}
+    bx0, by0, bz0 = rc.box_min[1], rc.box_min[2], rc.box_min[3]
+    bx1, by1, bz1 = rc.box_max[1], rc.box_max[2], rc.box_max[3]
+    @inbounds seg_vol[bx0:bx1, by0:by1, bz0:bz1] .= T.(undo_labels)
+
+    n_inner = min(max(0, target_n), rc.n0)
+    n_outer = min(max(0, target_n - rc.n0), length(rc.outer_order))
+    bw, bh = rc.bw, rc.bh
+    stride_z = bw * bh
+
+    @inbounds for i in 1:n_inner
+        lin = Int(rc.inner_order[i]) - 1
+        kz = div(lin, stride_z)
+        rem_z = lin - kz * stride_z
+        ky = div(rem_z, bw)
+        kx = rem_z - ky * bw
+        seg_vol[bx0 + kx, by0 + ky, bz0 + kz] = label_val
+    end
+    @inbounds for i in 1:n_outer
+        lin = Int(rc.outer_order[i]) - 1
+        kz = div(lin, stride_z)
+        rem_z = lin - kz * stride_z
+        ky = div(rem_z, bw)
+        kx = rem_z - ky * bw
+        seg_vol[bx0 + kx, by0 + ky, bz0 + kz] = label_val
+    end
+    return n_inner + n_outer
+end
+
+function _refresh_posthoc_rank_cache_from_gpu!(heat_state, vk_ctx, seg_vol, label_val, seed_xyz, spacing)
+    box_min = heat_state.current_box_min
+    box_max = heat_state.current_box_max
+    cmin = CartesianIndex(box_min[1], box_min[2], box_min[3])
+    cmax = CartesianIndex(box_max[1], box_max[2], box_max[3])
+    mask_box = VulkanHeatDiffusion.read_mask_box_from_staging(heat_state)
+    if mask_box === nothing
+        mask_box = BitArray(seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]] .== label_val)
+    end
+    u_box = VulkanHeatDiffusion.read_heat_box_to_cpu(heat_state, vk_ctx)
+    if u_box !== nothing && size(u_box) == size(mask_box)
+        _heatgdt_posthoc_rank_cache[] = _build_posthoc_rank_cache(u_box, mask_box, cmin, cmax, seed_xyz, spacing)
+    else
+        _heatgdt_posthoc_rank_cache[] = nothing
+    end
+end
 
 """
     reload_heatgdt_diffusivity_for_tp!(new_tp::Int; force::Bool=false)
@@ -369,8 +1094,13 @@ function reload_heatgdt_diffusivity_for_tp!(new_tp::Int; force::Bool=false)
                     
                     if !isempty(group_name) && haskey(h5, group_name)
                         grp = h5[group_name]
+                        use_baseline_ct = false
                         ds_to_read = if haskey(grp, target_dataset)
                             target_dataset
+                        elseif mod === :ct_only && haskey(h5, "BASELINE") && haskey(h5["BASELINE"], "diffusivity_ct")
+                            @info "[HeatDiffusion] '$target_dataset' not found in $group_name, using 'BASELINE/diffusivity_ct'"
+                            use_baseline_ct = true
+                            "diffusivity_ct"
                         elseif haskey(grp, "diffusivity")
                             @info "[HeatDiffusion] '$target_dataset' not found in $group_name, falling back to 'diffusivity'"
                             "diffusivity"
@@ -379,17 +1109,19 @@ function reload_heatgdt_diffusivity_for_tp!(new_tp::Int; force::Bool=false)
                         end
                         
                         if !isempty(ds_to_read)
-                            @info "[HeatDiffusion] Loading $ds_to_read for TP=$new_tp (modality=$mod) from HDF5 group: $group_name"
-                            diff_vol = Float32.(read(grp[ds_to_read]))
+                            src_grp = use_baseline_ct ? h5["BASELINE"] : grp
+                            src_name = use_baseline_ct ? "BASELINE" : group_name
+                            @info "[HeatDiffusion] Loading $ds_to_read for TP=$new_tp (modality=$mod) from HDF5 group: $src_name"
+                            diff_vol = Float32.(read(src_grp[ds_to_read]))
                             
                             is_preflipped = haskey(h5, "_meta_/preflipped") && read(h5["_meta_/preflipped"]) == 1
                             if !is_preflipped
                                 diff_vol = reverse(diff_vol, dims=2)
                             end
-                            if ds_to_read == target_dataset
+                            if ds_to_read == target_dataset || use_baseline_ct
                                 _tp_diffusivity_cache[cache_key] = diff_vol
                             end
-                            if ds_to_read == "diffusivity"
+                            if ds_to_read == "diffusivity" && !use_baseline_ct
                                 _tp_diffusivity_cache[(new_tp, :combined)] = diff_vol
                                 _tp_diffusivity_cache[new_tp] = diff_vol
                             end
@@ -503,30 +1235,11 @@ function start_inference_worker()
                     # Uses precomputed diffusivity field + self-normalizing adaptive edge PDE solver
                     K_val = heatgdt_K[]
                     theta_val = heatgdt_theta[]
-                    s_boost = 1.0f0
-                    edge_params = nothing
-                    if heatgdt_adaptive_contrast[] && InferenceClient._heatgdt_diffusivity[] !== nothing
-                        mean_sp = (job.spacing[1] + job.spacing[2] + job.spacing[3]) / 3.0
-                        R_phys = max(10.0, 3.0 + 2.0 * sqrt(K_val * 0.16) * mean_sp)
-                        s_boost = VulkanHeatDiffusion.compute_frontier_edge_scale(
-                            InferenceClient._heatgdt_diffusivity[], job.cx, job.cy, job.cz, R_phys, job.spacing;
-                            sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                        )
-                        if heatgdt_directional_normalization[]
-                            edge_params = VulkanHeatDiffusion.compute_directional_relative_edge_params(
-                                InferenceClient._heatgdt_diffusivity[], job.cx, job.cy, job.cz, R_phys, job.spacing;
-                                sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                            )
-                            if length(edge_params) >= 12 && edge_params[12] > 0.5f0
-                                K_val = max(K_val, 140)
-                                s_boost = min(s_boost, 1.25f0)
-                            end
-                        else
-                            edge_params = VulkanHeatDiffusion.compute_local_relative_edge_params(
-                                InferenceClient._heatgdt_diffusivity[], job.cx, job.cy, job.cz, R_phys, job.spacing;
-                                sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                            )
-                        end
+                    s_boost, edge_params, K_val = _compute_heat_edge_controls(
+                        InferenceClient._heatgdt_diffusivity[], job.cx, job.cy, job.cz, K_val, job.spacing
+                    )
+                    if !heatgdt_adaptive_contrast[] || InferenceClient._heatgdt_diffusivity[] === nothing
+                        edge_params = nothing
                     end
                     set_ai_status!("[Processing] Heat-GDT PDE solver (K=$K_val, θ=$theta_val, s_boost=$(round(s_boost, digits=2)))...")
                     mask = InferenceClient.run_heatgdt(
@@ -1945,15 +2658,44 @@ function reactToPetBlend(data::PetBlendEvent, stateObjects::Vector{StateDataFiel
 end
 
 function reactToLabelOpacity(data::LabelOpacityEvent, stateObjects::Vector{StateDataFields})
+    opac = clamp(Float32(data.opacity), 0.0f0, 1.0f0)
     for state in stateObjects
-        for tex in state.mainForDisplayObjects.listOfTextSpecifications
+        obj = state.mainForDisplayObjects
+        for tex in obj.listOfTextSpecifications
             # Update opacity for discrete segmentation masks and label overlays
             if tex.isMultiDiscreteMask || (!tex.isMainImage && !tex.isNuclearMask)
-                tex.maskContribution = clamp(data.opacity, 0.0f0, 1.0f0)
+                tex.maskContribution = opac
             end
         end
+        if obj.vulkanPipelineState !== nothing
+            obj.vulkanPipelineState.ubo_dirty = true
+        end
     end
-    @debug "Label opacity updated" opacity=data.opacity
+    @debug "Label opacity updated" opacity=opac
+    try; set_ai_status!("[Display] Label opacity: $(round(Int, opac * 100))%"); catch; end
+    try
+        LMW = _get_lmw()
+        if LMW !== nothing
+            obs_dict = getfield(LMW, :_lmw_observables)
+            if haskey(obs_dict, :set_label_opacity_cfg)
+                obs_dict[:set_label_opacity_cfg](opac)
+            end
+            if haskey(obs_dict, :slider_label_opacity)
+                if haskey(obs_dict, :is_syncing_label_opacity)
+                    obs_dict[:is_syncing_label_opacity][] = true
+                end
+                try
+                    obs_dict[:slider_label_opacity].value[] = opac
+                finally
+                    if haskey(obs_dict, :is_syncing_label_opacity)
+                        obs_dict[:is_syncing_label_opacity][] = false
+                    end
+                end
+            end
+            _safe_redraw(obs_dict)
+        end
+    catch; end
+    return opac
 end
 
 function reactToPaintVal(data::PaintValEvent, stateObjects::Vector{StateDataFields})
@@ -2009,6 +2751,9 @@ const tp_node_names = Dict{Int, String}()
 # Activates paint mode with the current lesion ID, updates GUI button colors.
 function reactToEditMode(data::MakieEvents.EditModeEvent, stateObjects::Vector{StateDataFields})
     lid = current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1
+    for st in stateObjects
+        st.fieldKeyboardStruct.isCtrlPressed = false
+    end
     # Activate painting in render state (same as PaintValEvent)
     reactToPaintVal(PaintValEvent(lid, true), stateObjects)
     # Update GUI: paint button highlighted, workflow state
@@ -2027,10 +2772,38 @@ end
 
 # ── ViewModeEvent (Esc key) ────────────────────────────────────────────────
 # Same as clicking the "View" button in the Makie metadata window.
-# Deactivates paint, returns to view mode, updates GUI button colors.
+# Deactivates all editing tools (paint, erase, Heat-GDT, move lesion), returns to view mode, updates GUI button colors.
 function reactToViewMode(data::MakieEvents.ViewModeEvent, stateObjects::Vector{StateDataFields})
-    # Deactivate painting in render state (same as PaintValEvent(-1, false))
+    # Flush any pending stroke undo transaction or post-hoc Heat-GDT commit before leaving edit mode
+    try; flush_posthoc_finalize!(); catch; end
+    romcad = nothing
+    try
+        romcad = parentmodule(@__MODULE__).ReactOnMouseClickAndDrag
+    catch
+        try
+            romcad = parentmodule(parentmodule(@__MODULE__)).ReactOnMouseClickAndDrag
+        catch; end
+    end
+    was_heatgdt = false
+    if romcad !== nothing
+        try; romcad.finalize_active_brush_tx!(stateObjects); catch; end
+        was_heatgdt = romcad._heatgdt_mode_active[]
+        romcad._heatgdt_mode_active[] = false
+        romcad._heatgdt_press_start[] = 0.0
+    end
+    _vk_heat_active[] = false
+    HEAT_GDT_COMMIT_THETA[] = heatgdt_theta[]
+    HEAT_GDT_LAST_DISPLAY_THETA[] = HEAT_DISPLAY_RAMP_START
+
+    # Deactivate painting/erasing & move mode across all panels, clear any stale Ctrl latch
+    for st in stateObjects
+        st.moveLesionMode = false
+        st.fieldKeyboardStruct.isCtrlPressed = false
+    end
     reactToPaintVal(PaintValEvent(-1, false), stateObjects)
+    if was_heatgdt
+        set_ai_status!("[View] Exited Heat-GDT / edit mode (Esc)")
+    end
     # Update GUI: view button highlighted, workflow state
     try
         LMW = _get_lmw()
@@ -2076,6 +2849,7 @@ function reactToSetTPLast(data::MakieEvents.SetTPLastEvent, stateObjects::Vector
 end
 
 const _shortcut_visibility_cache = Dict{UInt64, Bool}()
+const _shortcut_contrib_cache = Dict{UInt64, Float32}()
 
 # ── ToggleMaskVisibilityEvent (Q hold/release) ────────────────────────────
 # Q press: hide all masks, bone overlays, and anatomy. Q release: restore.
@@ -2102,6 +2876,9 @@ function reactToToggleMaskVisibility(data::MakieEvents.ToggleMaskVisibilityEvent
             end
         end
         state.isSliceChanged = true
+        if state.mainForDisplayObjects.vulkanPipelineState !== nothing
+            state.mainForDisplayObjects.vulkanPipelineState.ubo_dirty = true
+        end
     end
     if !is_press
         empty!(_shortcut_visibility_cache)
@@ -2110,33 +2887,50 @@ function reactToToggleMaskVisibility(data::MakieEvents.ToggleMaskVisibilityEvent
 end
 
 # ── ShowOnlyPETEvent (P hold) ──────────────────────────────────────────────
-# P hold: show only main images and PET/SPECT, hide all masks/overlays
+# P hold: show only PET/SPECT (hide CT and all lesion/anatomy/bone masks/overlays)
 function reactToShowOnlyPET(data::MakieEvents.ShowOnlyPETEvent, stateObjects::Vector{StateDataFields})
     for state in stateObjects
         for textSpec in state.mainForDisplayObjects.listOfTextSpecifications
-            if data.active  # press: hide all masks except PET/SPECT
-                if !haskey(_shortcut_visibility_cache, objectid(textSpec))
-                    _shortcut_visibility_cache[objectid(textSpec)] = textSpec.isVisible
+            tid = objectid(textSpec)
+            if data.active  # press: show only PET/SPECT, hide CT and all masks/overlays
+                if !haskey(_shortcut_visibility_cache, tid)
+                    _shortcut_visibility_cache[tid] = textSpec.isVisible
                 end
-                is_ct_tex = textSpec.studyType == "CT" || (isempty(textSpec.studyType) && textSpec.isMainImage && !textSpec.isNuclearMask && !(uppercase(textSpec.name) in ("PET", "SPECT")))
-                is_pet_spect = textSpec.studyType == "PET" || textSpec.studyType == "SPECT" || textSpec.isNuclearMask
-                
-                if is_ct_tex || is_pet_spect || textSpec.isMainImage
+                is_pet_spect = uppercase(strip(textSpec.studyType)) in ("PET", "SPECT") ||
+                               uppercase(strip(textSpec.name)) in ("PET", "SPECT") ||
+                               textSpec.isNuclearMask
+
+                if is_pet_spect
                     textSpec.isVisible = true
+                    if !textSpec.isMainImage
+                        if !haskey(_shortcut_contrib_cache, tid)
+                            _shortcut_contrib_cache[tid] = textSpec.maskContribution
+                        end
+                        # Ensure PET renders at full intensity even when CT is hidden or PET/CT blend was low
+                        textSpec.maskContribution = 1.0f0
+                    end
                 else
                     textSpec.isVisible = false
                 end
-            else  # release: restore all
-                if haskey(_shortcut_visibility_cache, objectid(textSpec))
-                    textSpec.isVisible = _shortcut_visibility_cache[objectid(textSpec)]
+            else  # release: restore all prior visibility & blend contributions
+                if haskey(_shortcut_visibility_cache, tid)
+                    textSpec.isVisible = _shortcut_visibility_cache[tid]
+                end
+                if haskey(_shortcut_contrib_cache, tid)
+                    textSpec.maskContribution = _shortcut_contrib_cache[tid]
                 end
             end
         end
         state.isSliceChanged = true
+        if state.mainForDisplayObjects.vulkanPipelineState !== nothing
+            state.mainForDisplayObjects.vulkanPipelineState.ubo_dirty = true
+        end
     end
     if !data.active
         empty!(_shortcut_visibility_cache)
+        empty!(_shortcut_contrib_cache)
     end
+    @debug "[KEYBOARD] P → Show only PET/SPECT: $(data.active ? "active" : "restored")"
 end
 
 # ── ShowOnlyCTEvent (T hold) ───────────────────────────────────────────────
@@ -2500,11 +3294,12 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
     # 6. Invalidate all caches referencing this lesion
     _invalidate_lesion_caches(lid)
 
-    # 7. Remove from UI dropdown list
+    # 7. Remove from UI dropdown list (selecting previous lesion in queue)
+    ui_next_lid::Union{Nothing, Int} = nothing
     if LMW !== nothing
         try
             if isdefined(LMW, :remove_lesion_from_ui!)
-                LMW.remove_lesion_from_ui!(lid)
+                ui_next_lid = LMW.remove_lesion_from_ui!(lid)
             end
         catch e
             @warn "[DELETE] remove_lesion_from_ui failed: $e"
@@ -2538,7 +3333,7 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
         catch; end
     end
 
-    # 11. Determine next active lesion and sync
+    # 11. Determine next active lesion (previous in UI queue, or previous ID) and sync
     remaining = Int[]
     if db_ref !== nothing && isa(db_ref, Observable)
         for k in keys(db_ref[])
@@ -2548,8 +3343,16 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
     end
     sort!(remaining)
 
-    if !isempty(remaining)
-        next_lid = first(remaining)
+    next_lid::Union{Nothing, Int} = if ui_next_lid !== nothing && ui_next_lid != lid
+        ui_next_lid
+    elseif !isempty(remaining)
+        prev_candidates = filter(<(lid), remaining)
+        !isempty(prev_candidates) ? last(prev_candidates) : first(remaining)
+    else
+        nothing
+    end
+
+    if next_lid !== nothing
         current_active_lesion_id[] = next_lid
         try
             reactToSyncLesion(SyncLesionEvent(next_lid, is_single_lesion_mode[]), stateObjects)
@@ -2557,7 +3360,9 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
         if LMW !== nothing
             try
                 lmw_lid_obs = getfield(LMW, :active_lesion_id)
-                lmw_lid_obs[] = string(next_lid)
+                if LMW.parse_lesion_id(lmw_lid_obs[]) != next_lid
+                    lmw_lid_obs[] = string(next_lid)
+                end
             catch; end
         end
     else
@@ -2789,9 +3594,20 @@ end
 Pops the most recent undoable action from the UndoStack and executes it.
 """
 function reactToUndo(data::MakieEvents.UndoEvent, stateObjects::Vector{StateDataFields})
+    try; flush_posthoc_finalize!(); catch; end
+    if _pending_brush_finalizer[] !== nothing
+        try
+            _pending_brush_finalizer[](stateObjects)
+        catch e
+            @debug "[UNDO] Pending brush finalizer skipped: $e"
+        end
+    end
     desc = UndoStack.pop_undo!()
     if desc === nothing
         println("[UNDO] Nothing to undo."); flush(stdout)
+        try; set_ai_status!("[Undo] Nothing to undo"); catch; end
+    else
+        println("[UNDO] Reverted: $desc"); flush(stdout)
     end
 end
 
@@ -4156,6 +4972,7 @@ function save_tp_mask_to_h5(tp_i::Int)::Bool
 end
 
 function flush_all_dirty_masks!()
+    try; flush_posthoc_finalize!(); catch; end
     tps = lock(_mask_save_lock) do
         collect(dirty_mask_tps)
     end
@@ -4191,14 +5008,17 @@ function flush_all_dirty_masks_async!()::Task
 end
 
 const _mask_autosave_task_started = Ref(false)
+const _autosave_stop = Ref(false)
 const _measurement_dirty = Ref(false)
 
 function _ensure_mask_autosave_task!()
     _mask_autosave_task_started[] && return
+    _autosave_stop[] = false
     _mask_autosave_task_started[] = true
     Threads.@spawn begin
-        while true
+        while !_autosave_stop[]
             sleep(2.0)
+            _autosave_stop[] && break
             # Defer heavy HDF5 disk writes while user is actively painting/erasing
             if time() - _last_paint_event_time[] < 3.0
                 continue
@@ -4221,7 +5041,32 @@ function _ensure_mask_autosave_task!()
                 end
             end
         end
+        _mask_autosave_task_started[] = false
     end
+end
+
+export shutdown_h5_persistence!
+"""Stop background HDF5 autosave tasks and flush any dirty state under `_hdf5_io_lock`."""
+function shutdown_h5_persistence!()
+    _autosave_stop[] = true
+    try
+        flush_all_dirty_masks!()
+    catch e
+        @warn "Shutdown mask flush failed: $e"
+    end
+    try
+        if _measurement_dirty[] && _main_obj_ref[] !== nothing && !isempty(h5_save_path_ref[])
+            save_measurements_to_h5()
+            _measurement_dirty[] = false
+        end
+    catch e
+        @warn "Shutdown measurement flush failed: $e"
+    end
+    # Briefly acquire HDF5 I/O lock to wait for any concurrent background write handle to close cleanly
+    try
+        lock(_hdf5_io_lock) do; end
+    catch; end
+    return nothing
 end
 
 export mark_measurements_dirty!, save_measurements_to_h5, load_measurements_from_h5!
@@ -4800,7 +5645,14 @@ function _load_tp_from_entry!(stateObjects, entry::TpCacheEntry, panel_idx; forc
             end
         elseif tex.name == "Mask" || tex.name == "segmentation" || (tex.isMultiDiscreteMask && tex.name != "Anatomy" && tex.name != "Bone_Overlay")
             tex.isVisible = _lesion_active[]
-            if tex.maskContribution <= 0.0f0
+            if panel_idx != 1 && !isempty(stateObjects) && stateObjects[1].mainForDisplayObjects !== nothing
+                for t1 in stateObjects[1].mainForDisplayObjects.listOfTextSpecifications
+                    if t1.name == "Mask" || t1.name == "segmentation" || (t1.isMultiDiscreteMask && t1.name != "Anatomy" && t1.name != "Bone_Overlay")
+                        tex.maskContribution = Float32(t1.maskContribution)
+                        break
+                    end
+                end
+            elseif tex.maskContribution <= 0.0f0
                 tex.maskContribution = 0.5f0
             end
         elseif tex.name == "Anatomy"
@@ -4808,7 +5660,14 @@ function _load_tp_from_entry!(stateObjects, entry::TpCacheEntry, panel_idx; forc
             tex.minAndMaxValue = T_mm.([1, ANATOMY_MAX_LABEL_ID])
             tex.allowedIDs = Float32[]
             tex.isVisible = _anatomy_active[]
-            if tex.maskContribution <= 0.0f0
+            if panel_idx != 1 && !isempty(stateObjects) && stateObjects[1].mainForDisplayObjects !== nothing
+                for t1 in stateObjects[1].mainForDisplayObjects.listOfTextSpecifications
+                    if t1.name == "Anatomy"
+                        tex.maskContribution = Float32(t1.maskContribution)
+                        break
+                    end
+                end
+            elseif tex.maskContribution <= 0.0f0
                 tex.maskContribution = 0.35f0
             end
         end
@@ -5235,6 +6094,12 @@ function reactToRevertToAI(data::MakieEvents.RevertToAIEvent, stateObjects::Vect
         end
         if orig_vox !== nothing || slice_restored
             if orig_vox !== nothing
+                cur_coords = findall(==(Int16(lid)), anat_i16)
+                all_c = union(Set(cur_coords), Set([c for c in orig_vox if checkbounds(Bool, anat_i16, c)]))
+                pre_changes = Tuple{CartesianIndex{3}, Int16}[(c, Int16(anat_i16[c])) for c in all_c]
+                if !isempty(pre_changes)
+                    push_mask_sparse_undo!("Revert to AI Anatomy (lesion $lid)", tp_idx, lid, true, anat_i16, pre_changes, stateObjects; revert_recorder=false)
+                end
                 anat_i16[anat_i16 .== Int16(lid)] .= Int16(0)
                 for idx in orig_vox
                     if checkbounds(Bool, anat_i16, idx)
@@ -5295,6 +6160,12 @@ function reactToRevertToAI(data::MakieEvents.RevertToAIEvent, stateObjects::Vect
 
     if orig_vox !== nothing || slice_restored
         if orig_vox !== nothing
+            cur_coords = findall(==(Int16(lid)), mask_i16)
+            all_c = union(Set(cur_coords), Set([c for c in orig_vox if checkbounds(Bool, mask_i16, c)]))
+            pre_changes = Tuple{CartesianIndex{3}, Int16}[(c, Int16(mask_i16[c])) for c in all_c]
+            if !isempty(pre_changes)
+                push_mask_sparse_undo!("Revert to AI (lesion $lid)", tp_idx, lid, false, mask_i16, pre_changes, stateObjects; revert_recorder=false)
+            end
             mask_i16[mask_i16 .== Int16(lid)] .= Int16(0)
             for idx in orig_vox
                 if checkbounds(Bool, mask_i16, idx)
@@ -6013,12 +6884,45 @@ function reactToAIInferenceResult(data::AIInferenceResultEvent, stateObjects::Ve
         return
     end
 
+    tp_idx_undo = _active_tp_for_mask_edit(stateObjects)
+    target_id = data.active_id
+    is_anat_ai = lymph_node_validation_mode[]
+    ai_pre_changes = Tuple{CartesianIndex{3}, Int16}[]
+
+    label_val = eltype(seg_vol)(data.active_id)
     if size(data.mask) == size(seg_vol)
-        label_val = eltype(seg_vol)(data.active_id)
+        nz = findall(>(0), data.mask)
+        sizehint!(ai_pre_changes, length(nz))
+        @inbounds for c in nz
+            old_v = Int16(round(Int, seg_vol[c]))
+            if old_v != Int16(label_val)
+                push!(ai_pre_changes, (c, old_v))
+            end
+        end
         seg_vol[data.mask .> 0] .= label_val
     else
-        label_val = eltype(seg_vol)(data.active_id)
+        w, h, d = size(seg_vol)
+        pw, ph, pd = size(data.mask)
+        rx = max(1, data.cx - pw):min(w, data.cx + pw)
+        ry = max(1, data.cy - ph):min(h, data.cy + ph)
+        rz = max(1, data.cz - pd):min(d, data.cz + pd)
+        pre_snap = copy(seg_vol[rx, ry, rz])
         InferenceClient.insert_patch!(seg_vol, data.mask, data.cx, data.cy, data.cz; label_val=label_val)
+        @inbounds for kz in eachindex(rz), ky in eachindex(ry), kx in eachindex(rx)
+            gx, gy, gz = rx[kx], ry[ky], rz[kz]
+            old_v = Int16(round(Int, pre_snap[kx, ky, kz]))
+            new_v = Int16(round(Int, seg_vol[gx, gy, gz]))
+            if new_v != old_v
+                push!(ai_pre_changes, (CartesianIndex(gx, gy, gz), old_v))
+            end
+        end
+    end
+    if !isempty(ai_pre_changes)
+        push_mask_sparse_undo!(
+            "$(data.algorithm) (lesion $(data.active_id))",
+            tp_idx_undo, Int(target_id), is_anat_ai, seg_vol, ai_pre_changes, stateObjects;
+            revert_recorder=(data.algorithm == "Heat-GDT")
+        )
     end
     @debug "$(data.algorithm) segmented $(count(data.mask .> 0)) patch voxels for lesion $(data.active_id) at ($(data.cx), $(data.cy), $(data.cz))."
     
@@ -6501,12 +7405,7 @@ function reactToToggleMoveLesionMode(data::ToggleMoveLesionModeEvent, stateObjec
 end
 
 atexit() do
-    flush_all_dirty_masks!()
-    try
-        if _measurement_dirty[] && _main_obj_ref[] !== nothing
-            save_measurements_to_h5()
-        end
-    catch; end
+    shutdown_h5_persistence!()
 end
 
 function reactToSetM2Reference(data::SetM2ReferenceEvent, stateObjects::Vector{StateDataFields})
@@ -6806,6 +7705,26 @@ function reactToEditLineMeasurement(data::MakieEvents.EditLineMeasurementEvent, 
     if length(stateObjects) >= 5; targets[5] = mz; end
     ReactToScroll = parentmodule(parentmodule(@__MODULE__)).ReactToScroll
     ReactToScroll.reactToScrollMultiPanel!(collect(keys(targets)), stateObjects, targets)
+end
+
+"""
+Handle Shift+B / Shift+T / Shift+P: switch Heat-GDT edge guidance modality directly
+(:combined, :ct_only, or :pet_only).
+"""
+function reactToSwitchHeatGDTEdgeMode(data::MakieEvents.SwitchHeatGDTEdgeModeEvent, stateObjects::Vector{StateDataFields})
+    switch_heatgdt_edge_modality!(data.modality)
+end
+
+"""
+Handle Shift+G: cycle Heat-GDT edge guidance modality (:combined -> :ct_only -> :pet_only -> :combined).
+"""
+function reactToCycleHeatGDTEdgeMode(data::MakieEvents.CycleHeatGDTEdgeModeEvent, stateObjects::Vector{StateDataFields})
+    order = (:combined, :ct_only, :pet_only)
+    cur = heatgdt_edge_modality[]
+    idx = findfirst(==(cur), order)
+    next_mod = idx === nothing ? :combined : order[mod1(idx + 1, length(order))]
+    switch_heatgdt_edge_modality!(next_mod)
+    return next_mod
 end
 
 """
@@ -7118,10 +8037,18 @@ function _ensure_gpu_smoothing_synced!(heat_state, vk_ctx)
     end
 end
 
-function _compute_heat_edge_controls(diff_vol, cx::Int, cy::Int, cz::Int, K_val::Int, spacing)
+function _compute_heat_edge_controls(diff_vol, cx::Int, cy::Int, cz::Int, K_val::Int, spacing; keep_K::Bool=false)
     s_boost = 1.0f0
     edge_params = (0.0f0, 0.0f0, 12.0f0, 0.85f0)
     K_out = K_val
+    if heatgdt_edge_modality[] === :ct_only
+        sens = clamp(Float32(heatgdt_sensitivity[]), 0.5f0, 2.0f0)
+        if heatgdt_adaptive_contrast[]
+            # Preserve calibrated TotalSeg CT barriers directly (no E_bg subtraction or tubular erasure)
+            return sens, (0.0f0, 0.0f0, clamp(12.0f0 * sens, 6.0f0, 24.0f0), 0.85f0), K_out
+        end
+        return s_boost, edge_params, K_out
+    end
     if heatgdt_adaptive_contrast[] && diff_vol !== nothing
         mean_sp = (spacing[1] + spacing[2] + spacing[3]) / 3.0
         R_phys = max(10.0, 3.0 + 2.0 * sqrt(K_val * 0.16) * mean_sp)
@@ -7136,7 +8063,9 @@ function _compute_heat_edge_controls(diff_vol, cx::Int, cy::Int, cz::Int, K_val:
                 sensitivity=heatgdt_sensitivity[], smoothing_sigma=sigma
             )
             if length(edge_params) >= 12 && edge_params[12] > 0.5f0
-                K_out = max(K_out, 140)
+                if !keep_K
+                    K_out = max(K_out, 140)
+                end
                 s_boost = min(s_boost, 1.25f0)
             end
         else
@@ -7171,12 +8100,22 @@ function _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol, cx::Int, c
     return heatgdt_dilation[]
 end
 
-function _sync_heatgdt_mask_state!(stateObjects::Vector{StateDataFields}, seg_vol, target_id::Int, heat_state)
-    for (pi, state) in enumerate(stateObjects)
-        try
-            _force_texture_upload!(stateObjects, pi)
-        catch
-            state.isSliceChanged = true
+function _sync_heatgdt_mask_state!(
+    stateObjects::Vector{StateDataFields},
+    seg_vol,
+    target_id::Int,
+    heat_state;
+    bbox::Union{Nothing, Tuple{NTuple{3, Int}, NTuple{3, Int}}}=nothing,
+    skip_texture_upload::Bool=false,
+    defer_heavy::Bool=false
+)
+    if !skip_texture_upload
+        for (pi, state) in enumerate(stateObjects)
+            try
+                _force_texture_upload!(stateObjects, pi)
+            catch
+                state.isSliceChanged = true
+            end
         end
     end
     seg_vol === nothing && return
@@ -7191,35 +8130,43 @@ function _sync_heatgdt_mask_state!(stateObjects::Vector{StateDataFields}, seg_vo
         haskey(tp_data_cache, tp_idx) ? tp_data_cache[tp_idx] : nothing
     end
     if entry !== nothing
+        rx = bbox !== nothing ? (bbox[1][1]:bbox[2][1]) : (1:size(seg_vol, 1))
+        ry = bbox !== nothing ? (bbox[1][2]:bbox[2][2]) : (1:size(seg_vol, 2))
+        rz = bbox !== nothing ? (bbox[1][3]:bbox[2][3]) : (1:size(seg_vol, 3))
+
         if lymph_node_validation_mode[]
             if entry.anat_i16 !== seg_vol && entry.anat_i16 !== nothing
-                entry.anat_i16 .= seg_vol
+                @views entry.anat_i16[rx, ry, rz] .= seg_vol[rx, ry, rz]
             end
             if entry.anatomy !== seg_vol && entry.anatomy !== nothing
-                entry.anatomy .= UInt16.(max.(0, seg_vol))
+                @views entry.anatomy[rx, ry, rz] .= UInt16.(max.(0, seg_vol[rx, ry, rz]))
             end
             mark_tp_anatomy_dirty!(tp_idx)
             if target_id > 0
                 mark_expert_edit!(target_id)
-                invalidate_and_recompute_lesion_metrics_async!(target_id, tp_idx, entry.anat_i16 !== nothing ? entry.anat_i16 : seg_vol)
+                if !defer_heavy
+                    invalidate_and_recompute_lesion_metrics_async!(target_id, tp_idx, entry.anat_i16 !== nothing ? entry.anat_i16 : seg_vol)
+                end
             end
         else
             if entry.mask isa Array{Int8, 3}
-                entry.mask .= clamp.(seg_vol, Int8(-128), Int8(127))
+                @views entry.mask[rx, ry, rz] .= clamp.(seg_vol[rx, ry, rz], Int8(-128), Int8(127))
             elseif entry.mask !== seg_vol
-                entry.mask .= seg_vol
+                @views entry.mask[rx, ry, rz] .= seg_vol[rx, ry, rz]
             end
             if entry.mask_i16 !== seg_vol
-                entry.mask_i16 .= seg_vol
+                @views entry.mask_i16[rx, ry, rz] .= seg_vol[rx, ry, rz]
             end
             mark_tp_mask_dirty!(tp_idx)
             if target_id > 0
                 mark_expert_edit!(target_id)
-                invalidate_and_recompute_lesion_metrics_async!(target_id, tp_idx, seg_vol)
+                if !defer_heavy
+                    invalidate_and_recompute_lesion_metrics_async!(target_id, tp_idx, seg_vol)
+                end
             end
         end
 
-        if heat_state !== nothing && (tp_idx in mri_compare_tps || mri_main_multimodal_mode[] || mri_compare_mode[])
+        if !defer_heavy && heat_state !== nothing && (tp_idx in mri_compare_tps || mri_main_multimodal_mode[] || mri_compare_mode[])
             b_min = heat_state.current_box_min
             b_max = heat_state.current_box_max
             bbox_heat = (b_min[1]:b_max[1], b_min[2]:b_max[2], b_min[3]:b_max[3])
@@ -7229,6 +8176,267 @@ function _sync_heatgdt_mask_state!(stateObjects::Vector{StateDataFields}, seg_vo
                     _force_texture_upload!(stateObjects, pi)
                 catch; end
             end
+        end
+    end
+end
+
+function _panel_slice_dim_for_heatgdt(panel_idx::Int, state::StateDataFields)::Int
+    if (mri_main_multimodal_mode[] && panel_idx in (1, 2, 3, 4)) || (mri_compare_mode[] && panel_idx in (6, 7, 8, 9))
+        return Int(state.onScrollData.dimensionToScroll)
+    elseif panel_idx in (3, 8)
+        return 1
+    elseif panel_idx in (4, 9)
+        return 2
+    else
+        return 3
+    end
+end
+
+function _collect_heatgdt_slice_targets(
+    stateObjects::Vector{StateDataFields},
+    box_min::NTuple{3, Int},
+    box_max::NTuple{3, Int};
+    check_box::Bool=true,
+    require_visible::Bool=true
+)
+    target_tex_name = lymph_node_validation_mode[] ? "Anatomy" : "Mask"
+    targets = VulkanHeatDiffusion.SliceRenderTarget[]
+    panel_indices = Int[]
+    n_panels = min(length(stateObjects), 10)
+    sizehint!(targets, n_panels)
+    sizehint!(panel_indices, n_panels)
+    for panel_idx in 1:n_panels
+        if (compare_mode[] || mri_compare_mode[]) && !mri_main_multimodal_mode[] && panel_idx >= 5
+            continue
+        end
+        state = stateObjects[panel_idx]
+        if state.calcDimsStruct.mainQuadVertSize <= 0 || all(iszero, state.calcDimsStruct.mainImageQuadVert)
+            continue
+        end
+        obj = state.mainForDisplayObjects
+        if obj === nothing || obj.vulkanTextures === nothing || isempty(obj.vulkanTextures) || state.currentlyDispDat === nothing
+            continue
+        end
+        if require_visible && obj.listOfTextSpecifications !== nothing
+            ts = nothing
+            for cand in obj.listOfTextSpecifications
+                if cand.name == target_tex_name || (!lymph_node_validation_mode[] && cand.name == "segmentation")
+                    ts = cand
+                    break
+                end
+            end
+            if ts !== nothing && !ts.isVisible
+                continue
+            end
+        end
+        tex_idx = findfirst(d -> d.name == target_tex_name || (!lymph_node_validation_mode[] && d.name == "segmentation"), state.onScrollData.dataToScroll)
+        if tex_idx === nothing || tex_idx > length(obj.vulkanTextures)
+            continue
+        end
+        vk_tex = obj.vulkanTextures[tex_idx]
+        sdim = _panel_slice_dim_for_heatgdt(panel_idx, state)
+        snum = Int(state.currentlyDispDat.sliceNumber)
+        snum <= 0 && continue
+        if check_box && box_min[1] <= box_max[1] && (snum < box_min[sdim] || snum > box_max[sdim])
+            continue
+        end
+        push!(targets, VulkanHeatDiffusion.SliceRenderTarget(vk_tex, sdim, snum - 1))
+        push!(panel_indices, panel_idx)
+    end
+    return targets, panel_indices, target_tex_name
+end
+
+function _sync_heatgdt_display_slices_mem!(
+    stateObjects::Vector{StateDataFields},
+    panel_indices::Vector{Int},
+    seg_vol,
+    target_tex_name::String
+)
+    seg_vol === nothing && return
+    for panel_idx in panel_indices
+        state = stateObjects[panel_idx]
+        obj = state.mainForDisplayObjects
+        state.currentlyDispDat === nothing && continue
+        sdim = _panel_slice_dim_for_heatgdt(panel_idx, state)
+        snum = Int(state.currentlyDispDat.sliceNumber)
+        (snum < 1 || snum > size(seg_vol, sdim)) && continue
+        for td in state.currentlyDispDat.listOfDataAndImageNames
+            if td.name == target_tex_name || (!lymph_node_validation_mode[] && td.name == "segmentation")
+                sl = if sdim == 1
+                    @view seg_vol[snum, :, :]
+                elseif sdim == 2
+                    @view seg_vol[:, snum, :]
+                else
+                    @view seg_vol[:, :, snum]
+                end
+                if size(td.dat) == size(sl)
+                    @views td.dat .= eltype(td.dat).(sl)
+                end
+                break
+            end
+        end
+        if obj !== nothing && obj.vulkanPipelineState !== nothing
+            obj.vulkanPipelineState.ubo_dirty = true
+        end
+    end
+end
+
+function _kick_posthoc_rank_cache_async!(
+    u_box, seg_vol,
+    box_min::NTuple{3, Int}, box_max::NTuple{3, Int},
+    label_val, seed_xyz::NTuple{3, Int}, spacing
+)
+    u_box === nothing && return nothing
+    _posthoc_cache_gen[] += 1
+    gen = _posthoc_cache_gen[]
+    cmin = CartesianIndex(box_min[1], box_min[2], box_min[3])
+    cmax = CartesianIndex(box_max[1], box_max[2], box_max[3])
+    mask_box = BitArray(@view(seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]]) .== label_val)
+    size(u_box) == size(mask_box) || return nothing
+    u_copy = copy(u_box)
+    _heatgdt_posthoc_rank_cache[] = nothing
+    @async begin
+        try
+            sleep(0.08)
+            _posthoc_cache_gen[] == gen || return
+            rc = _build_posthoc_rank_cache(u_copy, mask_box, cmin, cmax, seed_xyz, spacing)
+            if _posthoc_cache_gen[] == gen
+                _heatgdt_posthoc_rank_cache[] = rc
+            end
+        catch e
+            @debug "[Heat-GDT Post-Hoc] Async rank cache build failed: $e"
+        end
+    end
+    return nothing
+end
+
+function _update_heatgdt_posthoc_vulkan_preview!(
+    stateObjects::Vector{StateDataFields},
+    heat_state, vk_ctx,
+    seg_vol, label_val,
+    box_min, box_max;
+    upload_mask::Bool=true
+)::Bool
+    (heat_state === nothing || vk_ctx === nothing || !heat_state.is_initialized) && return false
+    bmin = (Int(box_min[1]), Int(box_min[2]), Int(box_min[3]))
+    bmax = (Int(box_max[1]), Int(box_max[2]), Int(box_max[3]))
+    if upload_mask
+        ok = VulkanHeatDiffusion.upload_mask_box_to_gpu!(heat_state, vk_ctx, seg_vol, label_val, bmin, bmax)
+        !ok && return false
+    end
+
+    targets, panel_indices, target_tex_name = _collect_heatgdt_slice_targets(
+        stateObjects, bmin, bmax; check_box=true, require_visible=false
+    )
+    _sync_heatgdt_display_slices_mem!(stateObjects, panel_indices, seg_vol, target_tex_name)
+
+    isempty(targets) && return true
+    return VulkanHeatDiffusion.render_slices_to_textures!(
+        heat_state, vk_ctx, targets, UInt32(label_val);
+        source=:mask, theta=0.5f0, dilation_radius=0,
+        use_box=true, box_min=bmin, box_max=bmax
+    )
+end
+
+const _POSTHOC_FINALIZE_LOCK = ReentrantLock()
+const _POSTHOC_FINALIZE_TIMER = Ref{Union{Nothing, Timer}}(nothing)
+const _POSTHOC_FINALIZE_PENDING = Ref{Any}(nothing)
+
+function flush_posthoc_finalize!(; skip_action::Union{Nothing, String}=nothing, skip_rank_cache::Bool=false)
+    pending = lock(_POSTHOC_FINALIZE_LOCK) do
+        t = _POSTHOC_FINALIZE_TIMER[]
+        if t !== nothing
+            try; close(t); catch; end
+            _POSTHOC_FINALIZE_TIMER[] = nothing
+        end
+        p = _POSTHOC_FINALIZE_PENDING[]
+        if p !== nothing && skip_action !== nothing && p.action == skip_action
+            return nothing
+        end
+        _POSTHOC_FINALIZE_PENDING[] = nothing
+        return p
+    end
+    pending === nothing && return false
+    try
+        if pending.apply_mask && pending.heat_state !== nothing && pending.vk_ctx !== nothing && pending.seg_vol !== nothing
+            if pending.undo_labels !== nothing
+                @views pending.seg_vol[pending.bmin[1]:pending.bmax[1], pending.bmin[2]:pending.bmax[2], pending.bmin[3]:pending.bmax[3]] .= pending.undo_labels
+            end
+            VulkanHeatDiffusion.redilate_current_mask!(pending.heat_state, pending.vk_ctx, pending.dilation;
+                theta=pending.theta, copy_box_to_cpu=true)
+            VulkanHeatDiffusion.apply_box_mask_to_segvol!(
+                pending.heat_state, pending.seg_vol, eltype(pending.seg_vol)(pending.target_id);
+                theta=pending.theta
+            )
+            _, p_indices, t_name = _collect_heatgdt_slice_targets(
+                pending.stateObjects, pending.bmin, pending.bmax; check_box=true
+            )
+            _sync_heatgdt_display_slices_mem!(pending.stateObjects, p_indices, pending.seg_vol, t_name)
+            _sync_heatgdt_mask_state!(
+                pending.stateObjects, pending.seg_vol, pending.target_id, pending.heat_state;
+                bbox=(pending.bmin, pending.bmax), skip_texture_upload=true, defer_heavy=true
+            )
+        end
+        if !skip_rank_cache && pending.refresh_rank_cache && pending.heat_state !== nothing && pending.vk_ctx !== nothing
+            _refresh_posthoc_rank_cache_from_gpu!(
+                pending.heat_state, pending.vk_ctx, pending.seg_vol,
+                eltype(pending.seg_vol)(pending.target_id),
+                (pending.heat_state.seed_x, pending.heat_state.seed_y, pending.heat_state.seed_z),
+                HEAT_GDT_LAST_SPACING[]
+            )
+        end
+        if pending.target_id > 0
+            invalidate_and_recompute_lesion_metrics_async!(pending.target_id, pending.tp_idx, pending.seg_vol)
+        end
+        if pending.heat_state !== nothing && (pending.tp_idx in mri_compare_tps || mri_main_multimodal_mode[] || mri_compare_mode[])
+            bbox_heat = (pending.bmin[1]:pending.bmax[1], pending.bmin[2]:pending.bmax[2], pending.bmin[3]:pending.bmax[3])
+            sync_mri_mask_across_modalities!(pending.tp_idx, bbox_heat)
+            for pi in 1:length(pending.stateObjects)
+                try; _force_texture_upload!(pending.stateObjects, pi); catch; end
+            end
+        end
+        LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
+        rc_now = _heatgdt_posthoc_rank_cache[]
+        LER.record_posthoc_event!(pending.tp_idx, pending.target_id, pending.action, pending.seg_vol;
+            theta=pending.theta, dilation=pending.dilation,
+            auto_dilation=pending.auto_dilation,
+            smoothing=pending.smoothing,
+            edge_modality=pending.edge_modality,
+            posthoc_offset=pending.posthoc_offset,
+            raw_heat_box=(rc_now !== nothing ? rc_now.u_box : pending.raw_u),
+            raw_box_origin=(rc_now !== nothing ? (rc_now.box_min[1], rc_now.box_min[2], rc_now.box_min[3]) : pending.raw_origin))
+    catch e
+        @debug "[Heat-GDT Post-Hoc] Deferred finalize failed: $e"
+    end
+    return true
+end
+
+function _schedule_posthoc_finalize!(
+    stateObjects, seg_vol, target_id::Int, tp_idx::Int, action::String,
+    theta::Float32, dilation::Int, auto_dilation::Bool, smoothing::Float32,
+    edge_modality::String, posthoc_offset::Float64,
+    raw_u, raw_origin, bmin::NTuple{3, Int}, bmax::NTuple{3, Int},
+    heat_state, vk_ctx;
+    refresh_rank_cache::Bool=false,
+    apply_mask::Bool=false,
+    undo_labels=nothing,
+    delay_s::Float64=0.25
+)
+    lock(_POSTHOC_FINALIZE_LOCK) do
+        old_t = _POSTHOC_FINALIZE_TIMER[]
+        if old_t !== nothing
+            try; close(old_t); catch; end
+        end
+        _POSTHOC_FINALIZE_PENDING[] = (
+            stateObjects=stateObjects, seg_vol=seg_vol, target_id=target_id, tp_idx=tp_idx,
+            action=action, theta=theta, dilation=dilation, auto_dilation=auto_dilation,
+            smoothing=smoothing, edge_modality=edge_modality, posthoc_offset=posthoc_offset,
+            raw_u=raw_u, raw_origin=raw_origin, bmin=bmin, bmax=bmax,
+            heat_state=heat_state, vk_ctx=vk_ctx, refresh_rank_cache=refresh_rank_cache,
+            apply_mask=apply_mask, undo_labels=undo_labels
+        )
+        _POSTHOC_FINALIZE_TIMER[] = Timer(delay_s) do _
+            try; flush_posthoc_finalize!(); catch; end
         end
     end
 end
@@ -7243,10 +8451,15 @@ Executes a complete single-click Heat-GDT segmentation on the active lesion seed
 Runs K diffusion steps on the GPU (or CPU fallback), commits the discrete segmentation to seg_vol,
 updates all 2D slice textures, and synchronizes with the timepoint cache.
 """
+const _oneclick_already_presented = Ref{Bool}(false)
+
 function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::Int, cy::Int, cz::Int;
                                    K::Union{Int, Nothing}=nothing,
                                    theta::Union{Float32, Nothing}=nothing,
                                    active_id::Union{Int, Nothing}=nothing)
+    try; flush_posthoc_finalize!(; skip_rank_cache=true); catch; end
+    _oneclick_already_presented[] = false
+    _posthoc_cache_gen[] += 1
     t_start = time()
     if isempty(stateObjects)
         @warn "[Heat-GDT 1-Click] stateObjects is empty"
@@ -7311,31 +8524,7 @@ function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::I
 
     # 5. Adaptive frontier contrast boost and local relative edge normalization
     diff_vol = InferenceClient._heatgdt_diffusivity[]
-    s_boost = 1.0f0
-    edge_params = (0.0f0, 0.0f0, 12.0f0, 0.85f0)
-    if heatgdt_adaptive_contrast[] && diff_vol !== nothing
-        mean_sp = (ct_spacing[1] + ct_spacing[2] + ct_spacing[3]) / 3.0
-        R_phys = max(10.0, 3.0 + 2.0 * sqrt(K_val * 0.16) * mean_sp)
-        s_boost = VulkanHeatDiffusion.compute_frontier_edge_scale(
-            diff_vol, cx, cy, cz, R_phys, ct_spacing;
-            sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-        )
-        if heatgdt_directional_normalization[]
-            edge_params = VulkanHeatDiffusion.compute_directional_relative_edge_params(
-                diff_vol, cx, cy, cz, R_phys, ct_spacing;
-                sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-            )
-            if length(edge_params) >= 12 && edge_params[12] > 0.5f0
-                K_val = max(K_val, 140)
-                s_boost = min(s_boost, 1.25f0)
-            end
-        else
-            edge_params = VulkanHeatDiffusion.compute_local_relative_edge_params(
-                diff_vol, cx, cy, cz, R_phys, ct_spacing;
-                sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-            )
-        end
-    end
+    s_boost, edge_params, K_val = _compute_heat_edge_controls(diff_vol, cx, cy, cz, K_val, ct_spacing)
 
     # 6. Check GPU readiness
     heat_state = _vk_heat_state[]
@@ -7348,7 +8537,28 @@ function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::I
     end
 
     vox_count = 0
+    is_anat_hg = lymph_node_validation_mode[]
+    tp_idx = _active_tp_for_mask_edit(stateObjects)
+    undo_bmin = nothing
+    undo_bmax = nothing
+    undo_pre_box = nothing
+    prev_heat_snap = nothing
+    rec_ev_before_oneclick = 0
+    try
+        rec_ev_before_oneclick = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder.get_pending_event_count(tp_idx, Int(target_id))
+    catch; end
+
+    local rec_raw_heat_box = nothing
+    local rec_raw_box_origin = nothing
+    local rec_auto_dil = false
+    local used_gpu_targets = false
+    local gpu_panel_indices = Int[]
+    local target_tex_name = is_anat_hg ? "Anatomy" : "Mask"
     if gpu_ready
+        # Snapshot previous Heat-GDT state on GPU & CPU BEFORE overwriting buffers
+        gpu_backed = VulkanHeatDiffusion.backup_heat_state_gpu!(heat_state, vk_ctx)
+        prev_heat_snap = _capture_heatgdt_undo_state(heat_state, vk_ctx; gpu_backed_for_next=gpu_backed)
+
         # Update UBO minAndMaxValue for active ID
         u_active = UInt32(target_id)
         for state in stateObjects
@@ -7373,53 +8583,152 @@ function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::I
         HEAT_GDT_LAST_THETA[] = theta_val
         _ensure_gpu_smoothing_synced!(heat_state, vk_ctx)
 
-        # Seed and diffuse K steps on GPU (extract un-dilated boundary first for PET edge check)
-        VulkanHeatDiffusion.seed_only!(heat_state, vk_ctx, cx, cy, cz; seed_radius=1, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params)
-        VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, K_val;
-            theta=theta_val, copy_box_to_cpu=true, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=0)
+        gpu_targets, gpu_panel_indices, target_tex_name = _collect_heatgdt_slice_targets(
+            stateObjects, (1, 1, 1), (0, 0, 0); check_box=false
+        )
+        # Clear stale auto-PET dilation carried over from a previous lesion before previewing on GPU
+        if heatgdt_auto_dilation_active[]
+            heatgdt_auto_dilation_active[] = false
+            if heatgdt_dilation[] != 0
+                heatgdt_dilation[] = 0
+            end
+        end
+        initial_dil_vox = clamp(heatgdt_dilation[], 0, 3)
 
-        # Auto-detect strong PET lesion edges -> auto-set dilation=2, then re-dilate on GPU if needed
-        dil_vox = _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol, cx, cy, cz, edge_params)
-        if dil_vox > 0
-            VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, dil_vox; theta=theta_val, copy_box_to_cpu=true)
+        if !isempty(gpu_targets)
+            # Zero-copy fused GPU path: clear dirty bbox + seed + K steps + render visible panels
+            VulkanHeatDiffusion.seed_and_step_and_render!(
+                heat_state, vk_ctx, cx, cy, cz, K_val, gpu_targets, u_active;
+                seed_radius=1, theta=theta_val, dilation_radius=initial_dil_vox,
+                spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params
+            )
+            for pidx in gpu_panel_indices
+                p_obj = stateObjects[pidx].mainForDisplayObjects
+                if p_obj !== nothing && p_obj.vulkanPipelineState !== nothing
+                    p_obj.vulkanPipelineState.ubo_dirty = true
+                end
+            end
+            if _present_frame_callback[] !== nothing
+                _present_frame_callback[]()
+                _oneclick_already_presented[] = true
+            end
+            used_gpu_targets = true
+            # End-of-operation single extraction + PET auto-dilation check
+            VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, 0;
+                theta=theta_val, copy_box_to_cpu=true, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=0)
+            dil_vox = _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol, cx, cy, cz, edge_params)
+            rec_auto_dil = heatgdt_auto_dilation_active[]
+            if dil_vox > 0
+                VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, dil_vox; theta=theta_val, copy_box_to_cpu=true)
+                if dil_vox != initial_dil_vox
+                    VulkanHeatDiffusion.render_slices_to_textures!(
+                        heat_state, vk_ctx, gpu_targets, u_active;
+                        source=:mask, theta=0.5f0, dilation_radius=0,
+                        use_box=true, box_min=heat_state.current_box_min, box_max=heat_state.current_box_max
+                    )
+                    _oneclick_already_presented[] = false
+                end
+            end
+        else
+            # Headless / no-VkTexture GPU path
+            VulkanHeatDiffusion.seed_only!(heat_state, vk_ctx, cx, cy, cz; seed_radius=1, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params)
+            VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, K_val;
+                theta=theta_val, copy_box_to_cpu=true, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=0)
+            dil_vox = _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol, cx, cy, cz, edge_params)
+            rec_auto_dil = heatgdt_auto_dilation_active[]
+            if dil_vox > 0
+                VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, dil_vox; theta=theta_val, copy_box_to_cpu=true)
+            end
         end
 
         # Populate undo state for post-hoc size / dilation / smoothing adjustment
         box_min = heat_state.current_box_min
         box_max = heat_state.current_box_max
-        HEAT_GDT_UNDO_BOX_MIN[] = CartesianIndex(box_min[1], box_min[2], box_min[3])
-        HEAT_GDT_UNDO_BOX_MAX[] = CartesianIndex(box_max[1], box_max[2], box_max[3])
-        HEAT_GDT_UNDO_LABELS[] = copy(seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]])
+        undo_bmin = CartesianIndex(box_min[1], box_min[2], box_min[3])
+        undo_bmax = CartesianIndex(box_max[1], box_max[2], box_max[3])
+        undo_pre_box = Int16.(seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]])
+        HEAT_GDT_UNDO_BOX_MIN[] = undo_bmin
+        HEAT_GDT_UNDO_BOX_MAX[] = undo_bmax
+        HEAT_GDT_UNDO_LABELS[] = UInt16.(max.(0, undo_pre_box))
         HEAT_GDT_LAST_SEG_VOL[] = seg_vol
         HEAT_GDT_LAST_TARGET_ID[] = UInt16(target_id)
 
-        # Commit discrete mask
+        # Commit discrete mask & capture raw heat box for recorder without blocking on rank-cache sort
         vox_count = VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val)
+        rec_raw_heat_box = VulkanHeatDiffusion.read_heat_box_to_cpu(heat_state, vk_ctx)
+        if rec_raw_heat_box !== nothing
+            rec_raw_box_origin = (box_min[1], box_min[2], box_min[3])
+        end
+        _kick_posthoc_rank_cache_async!(rec_raw_heat_box, seg_vol, box_min, box_max, label_val, (cx, cy, cz), ct_spacing)
+        heatgdt_posthoc_size_offset[] = 0.0
     else
         # CPU Fallback
+        used_gpu_targets = false
+        gpu_panel_indices = Int[]
+        target_tex_name = lymph_node_validation_mode[] ? "Anatomy" : "Mask"
+        prev_heat_snap = _capture_heatgdt_undo_state(heat_state, vk_ctx; gpu_backed_for_next=false)
         if ct_vol !== nothing
             pts = zeros(Float32, size(ct_vol))
             pts[cx, cy, cz] = 1.0f0
             pet_safe = pet_vol !== nothing ? pet_vol : zeros(Float32, size(ct_vol))
+            raw_heat_ref = Ref{Any}(nothing)
             mask_cpu = InferenceClient.run_heatgdt(ct_vol, pet_safe, pts, cx, cy, cz;
-                K=K_val, theta=theta_val, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params)
+                K=K_val, theta=theta_val, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params,
+                raw_heat_out=raw_heat_ref)
+            if raw_heat_ref[] !== nothing
+                rec_raw_heat_box = raw_heat_ref[]
+                rec_raw_box_origin = (cx - 32, cy - 32, cz - 32)
+            end
             if mask_cpu !== nothing
-                vox_count = count(mask_cpu .> 0)
-                seg_vol[mask_cpu .> 0] .= label_val
+                if size(mask_cpu) == size(seg_vol)
+                    nz = findall(>(0), mask_cpu)
+                    vox_count = length(nz)
+                    if !isempty(nz)
+                        xs = [c[1] for c in nz]; ys = [c[2] for c in nz]; zs = [c[3] for c in nz]
+                        undo_bmin = CartesianIndex(minimum(xs), minimum(ys), minimum(zs))
+                        undo_bmax = CartesianIndex(maximum(xs), maximum(ys), maximum(zs))
+                        undo_pre_box = Int16.(seg_vol[undo_bmin:undo_bmax])
+                        seg_vol[mask_cpu .> 0] .= label_val
+                    end
+                else
+                    w, h, d = size(seg_vol)
+                    rx = max(1, cx - 32):min(w, cx + 31)
+                    ry = max(1, cy - 32):min(h, cy + 31)
+                    rz = max(1, cz - 32):min(d, cz + 31)
+                    undo_bmin = CartesianIndex(first(rx), first(ry), first(rz))
+                    undo_bmax = CartesianIndex(last(rx), last(ry), last(rz))
+                    undo_pre_box = Int16.(seg_vol[rx, ry, rz])
+                    InferenceClient.insert_patch!(seg_vol, mask_cpu, cx, cy, cz; label_val=label_val)
+                    vox_count = count(==(label_val), @view seg_vol[rx, ry, rz])
+                end
             end
         end
     end
 
-    # 7. Update display textures across all panels
-    for pi in 1:length(stateObjects)
-        try
-            _force_texture_upload!(stateObjects, pi)
-        catch
-            stateObjects[pi].isSliceChanged = true
+    if undo_bmin !== nothing && undo_bmax !== nothing && undo_pre_box !== nothing
+        _push_mask_box_undo!(
+            "Heat-GDT 1-Click (lesion $target_id)",
+            tp_idx, Int(target_id), is_anat_hg, seg_vol,
+            undo_bmin, undo_bmax, undo_pre_box, stateObjects;
+            heat_prev=prev_heat_snap, restore_heat=true, revert_recorder=true,
+            recorder_target_events=rec_ev_before_oneclick
+        )
+    end
+
+    # 7. Keep in-memory 2D slices synchronized without forcing full CT/PET texture re-uploads when GPU rendered directly
+    if used_gpu_targets
+        _sync_heatgdt_display_slices_mem!(stateObjects, gpu_panel_indices, seg_vol, target_tex_name)
+    else
+        for pi in 1:length(stateObjects)
+            try
+                _force_texture_upload!(stateObjects, pi)
+            catch
+                stateObjects[pi].isSliceChanged = true
+            end
         end
     end
 
-    # 8. Synchronize discrete mask to TP cache
+    # 8. Synchronize discrete mask bbox to TP cache
     tp_idx = if mri_main_multimodal_mode[]
         p_act = current_hovered_panel[]
         (p_act in (1, 2, 3, 4) && stateObjects[p_act].onScrollData.currentTpIndex >= 0) ? stateObjects[p_act].onScrollData.currentTpIndex : (current_tp_index[] > 0 ? current_tp_index[] : 1)
@@ -7430,13 +8739,27 @@ function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::I
         haskey(tp_data_cache, tp_idx) ? tp_data_cache[tp_idx] : nothing
     end
     if entry !== nothing
-        if entry.mask isa Array{Int8, 3}
-            entry.mask .= clamp.(seg_vol, Int8(-128), Int8(127))
-        elseif entry.mask !== seg_vol
-            entry.mask .= seg_vol
-        end
-        if entry.mask_i16 !== seg_vol
-            entry.mask_i16 .= seg_vol
+        if undo_bmin !== nothing && undo_bmax !== nothing
+            rx_c = undo_bmin[1]:undo_bmax[1]
+            ry_c = undo_bmin[2]:undo_bmax[2]
+            rz_c = undo_bmin[3]:undo_bmax[3]
+            if entry.mask isa Array{Int8, 3}
+                @views entry.mask[rx_c, ry_c, rz_c] .= clamp.(seg_vol[rx_c, ry_c, rz_c], Int8(-128), Int8(127))
+            elseif entry.mask !== seg_vol
+                @views entry.mask[rx_c, ry_c, rz_c] .= seg_vol[rx_c, ry_c, rz_c]
+            end
+            if entry.mask_i16 !== seg_vol
+                @views entry.mask_i16[rx_c, ry_c, rz_c] .= seg_vol[rx_c, ry_c, rz_c]
+            end
+        else
+            if entry.mask isa Array{Int8, 3}
+                entry.mask .= clamp.(seg_vol, Int8(-128), Int8(127))
+            elseif entry.mask !== seg_vol
+                entry.mask .= seg_vol
+            end
+            if entry.mask_i16 !== seg_vol
+                entry.mask_i16 .= seg_vol
+            end
         end
         mark_tp_mask_dirty!(tp_idx)
         mark_expert_edit!(target_id)
@@ -7445,7 +8768,16 @@ function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::I
             LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
             LER.record_heatgdt_event!(tp_idx, Int(target_id), (cx, cy, cz), seg_vol;
                 theta=theta_val, K=K_val, dilation=heatgdt_dilation[],
-                smoothing=heatgdt_smoothing_sigma[], edge_modality=string(heatgdt_edge_modality[]))
+                auto_dilation=rec_auto_dil,
+                smoothing=heatgdt_smoothing_sigma[], edge_modality=string(heatgdt_edge_modality[]),
+                posthoc_offset=0.0,
+                adaptive_contrast=heatgdt_adaptive_contrast[],
+                directional_normalization=heatgdt_directional_normalization[],
+                sensitivity=heatgdt_sensitivity[],
+                s_boost=Float32(s_boost),
+                mode="1-click",
+                raw_heat_box=rec_raw_heat_box,
+                raw_box_origin=rec_raw_box_origin)
         catch e
             @warn "LesionEditsRecorder record_heatgdt_event! failed (one-shot): $e"
         end
@@ -7460,6 +8792,7 @@ function execute_one_click_heatgdt!(stateObjects::Vector{StateDataFields}, cx::I
         for pi in 1:length(stateObjects)
             try; _force_texture_upload!(stateObjects, pi); catch; end
         end
+        _oneclick_already_presented[] = false
     end
 
     dt_ms = (time() - t_start) * 1000.0
@@ -7473,15 +8806,15 @@ end
 GPU Heat-GDT: mouse press starts diffusion — seed the GPU heat field at the cursor's 3D position.
 """
 function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects::Vector{StateDataFields})
+    try; flush_posthoc_finalize!(; skip_rank_cache=true); catch; end
+    _posthoc_cache_gen[] += 1
     println("[Heat-GDT START] Entered reactToHeatGDTStart (window_id=$(event.window_id))"); flush(stdout)
-    # Block heat-GDT annotation on M2 (second monitor) — only main window allowed
     if event.window_id == 2
         set_ai_status!("[Heat-GDT] Not available on M2 compare screen")
         println("[Heat-GDT START] BLOCKED: window_id==2 (M2 screen)"); flush(stdout)
-        return
+        return :skip_render
     end
     
-    # In MRI Multimodal Quad view, switch GPU diffusivity to the active/clicked quadrant
     if mri_main_multimodal_mode[]
         p_act = current_hovered_panel[]
         if !(p_act in (1, 2, 3, 4))
@@ -7503,7 +8836,6 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
     heat_state = _vk_heat_state[]
     vk_ctx = _vk_heat_ctx[]
     
-    # On-demand initialization / upload if not ready yet
     if (heat_state === nothing || !heat_state.diffusivity_uploaded || !parentmodule(@__MODULE__)._vk_heat_uploaded[]) && vk_ctx !== nothing
         parentmodule(@__MODULE__).ensure_heatgdt_gpu!(vk_ctx)
         heat_state = _vk_heat_state[]
@@ -7512,23 +8844,22 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
     if heat_state === nothing || vk_ctx === nothing
         set_ai_status!("[Heat-GDT] GPU not initialized — falling back to CPU on release")
         println("[Heat-GDT START] BLOCKED: heat_state=$(heat_state === nothing ? "nothing" : "ok"), vk_ctx=$(vk_ctx === nothing ? "nothing" : "ok")"); flush(stdout)
-        return
+        return :skip_render
     end
     
     if !parentmodule(@__MODULE__)._vk_heat_uploaded[] || !heat_state.diffusivity_uploaded
         set_ai_status!("[Heat-GDT] GPU not ready: Diffusivity is missing or not uploaded")
         println("[Heat-GDT START] BLOCKED: _vk_heat_uploaded=$(parentmodule(@__MODULE__)._vk_heat_uploaded[]), heat_state.diffusivity_uploaded=$(heat_state.diffusivity_uploaded)"); flush(stdout)
-        return
+        return :skip_render
     end
     
     tp1 = stateObjects[1]
     if !tp1.valueForMasToSet.is_painting_active
         set_ai_status!("[Heat-GDT] Enter Edit mode first (press E)")
         println("[Heat-GDT START] BLOCKED: is_painting_active=false (edit mode not enabled)"); flush(stdout)
-        return
+        return :skip_render
     end
     
-    # Direct click coordinate mapping if provided, otherwise fallback to current_viewer_position
     cx, cy, cz = 0, 0, 0
     if event.x > 0 && event.y > 0 && !isempty(stateObjects)
         try
@@ -7554,13 +8885,12 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
     if cx <= 0 || cy <= 0 || cz <= 0
         set_ai_status!("[Heat-GDT GPU] Invalid cursor position — move cursor over image first")
         println("[Heat-GDT START] BLOCKED: invalid cursor position ($cx,$cy,$cz)"); flush(stdout)
-        return
+        return :skip_render
     end
     
-    # Validate seed is within volume bounds
     seg_vol = nothing
     for dat in tp1.onScrollData.dataToScroll
-        if dat.name == "Mask" || dat.name == "segmentation"
+        if (lymph_node_validation_mode[] && dat.name == "Anatomy") || (!lymph_node_validation_mode[] && (dat.name == "Mask" || dat.name == "segmentation"))
             seg_vol = dat.dat
             break
         end
@@ -7568,14 +8898,17 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
     if seg_vol !== nothing && !checkbounds(Bool, seg_vol, cx, cy, cz)
         set_ai_status!("[Heat-GDT GPU] Seed ($cx,$cy,$cz) out of bounds")
         println("[Heat-GDT START] BLOCKED: seed ($cx,$cy,$cz) out of bounds for seg_vol $(size(seg_vol))"); flush(stdout)
-        return
+        return :skip_render
     end
 
-    # ── One-Click Mode: execute full segmentation in one shot without requiring mouse hold ──
     if heatgdt_one_click_mode[]
         execute_one_click_heatgdt!(stateObjects, cx, cy, cz)
         _vk_heat_active[] = false
-        return
+        if _oneclick_already_presented[]
+            _oneclick_already_presented[] = false
+            return :skip_render
+        end
+        return nothing
     end
     
     _vk_heat_seed[] = (cx, cy, cz)
@@ -7583,13 +8916,12 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
     _vk_heat_display_steps[] = 0
     _vk_heat_active[] = true
 
-    # Update UBO minAndMaxValue to include the active ID so the shader does not filter it out
     active_id = UInt32(current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1)
     for state in stateObjects
         obj = state.mainForDisplayObjects
         if obj !== nothing && obj.listOfTextSpecifications !== nothing
             for ts in obj.listOfTextSpecifications
-                if ts.name == "Mask" || ts.name == "segmentation"
+                if ts.name == "Mask" || ts.name == "segmentation" || ts.name == "Anatomy"
                     if !isempty(ts.minAndMaxValue)
                         if ts.minAndMaxValue[1] > active_id || ts.minAndMaxValue[2] < active_id
                             ts.minAndMaxValue[1] = min(ts.minAndMaxValue[1], Float32(active_id))
@@ -7604,11 +8936,10 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
         end
     end
     _vk_heat_last_dispatch[] = time()
-    _vk_heat_start_time[] = time()    # Record start for display theta ramp
-    HEAT_GDT_COMMIT_THETA[] = heatgdt_theta[]           # Refresh commit threshold from current config
-    HEAT_GDT_LAST_DISPLAY_THETA[] = HEAT_DISPLAY_RAMP_START  # Reset display theta to ramp start
+    _vk_heat_start_time[] = time()
+    HEAT_GDT_COMMIT_THETA[] = heatgdt_theta[]
+    HEAT_GDT_LAST_DISPLAY_THETA[] = HEAT_DISPLAY_RAMP_START
     
-    # Seed the GPU heat field at cursor position (no diffusion steps yet)
     try
         ct_spacing = try
             stateObjects[1].onScrollData.dataToScrollDims.voxelSize
@@ -7619,172 +8950,121 @@ function reactToHeatGDTStart(event::MakieEvents.HeatGDTStartEvent, stateObjects:
             ct_spacing = (1.0, 1.0, 1.0)
         end
 
-        # Adaptive local edge contrast scaling and relative edge normalization
         diff_vol = InferenceClient._heatgdt_diffusivity[]
-        s_boost = 1.0f0
-        edge_params = (0.0f0, 0.0f0, 12.0f0, 0.85f0)
         K_target = heatgdt_K[]
-        if heatgdt_adaptive_contrast[] && diff_vol !== nothing
-            mean_sp = (ct_spacing[1] + ct_spacing[2] + ct_spacing[3]) / 3.0
-            R_phys = max(10.0, 3.0 + 2.0 * sqrt(K_target * 0.16) * mean_sp)
-            s_boost = VulkanHeatDiffusion.compute_frontier_edge_scale(
-                diff_vol, cx, cy, cz, R_phys, ct_spacing;
-                sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-            )
-            if heatgdt_directional_normalization[]
-                edge_params = VulkanHeatDiffusion.compute_directional_relative_edge_params(
-                    diff_vol, cx, cy, cz, R_phys, ct_spacing;
-                    sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                )
-                if length(edge_params) >= 12 && edge_params[12] > 0.5f0
-                    s_boost = min(s_boost, 1.25f0)
-                end
-            else
-                edge_params = VulkanHeatDiffusion.compute_local_relative_edge_params(
-                    diff_vol, cx, cy, cz, R_phys, ct_spacing;
-                    sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                )
-            end
-        end
+        s_boost, edge_params, _ = _compute_heat_edge_controls(diff_vol, cx, cy, cz, K_target, ct_spacing; keep_K=true)
 
         HEAT_GDT_LAST_SPACING[] = ct_spacing
         HEAT_GDT_LAST_K[] = K_target
         _ensure_gpu_smoothing_synced!(heat_state, vk_ctx)
 
-        println("[Heat-GDT START] Calling seed_only! at ($cx,$cy,$cz) with spacing=$ct_spacing, s_boost=$s_boost, edge_params=$edge_params..."); flush(stdout)
-        VulkanHeatDiffusion.seed_only!(heat_state, vk_ctx, cx, cy, cz; seed_radius=1, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params)
-        set_ai_status!("[Heat-GDT GPU] Growing from ($cx,$cy,$cz)...")
-        println("[Heat-GDT START] seed_only! SUCCESS — GPU diffusion active (s_boost=$s_boost)"); flush(stdout)
-        
-        # Initial step bounded by user-configured steps per frame refresh
-        initial_steps = min(clamp(heatgdt_steps_per_frame[], 1, 20), K_target)
+        _wand_gpu_backed[] = VulkanHeatDiffusion.backup_heat_state_gpu!(heat_state, vk_ctx)
+        _wand_pre_snapshot[] = _capture_heatgdt_undo_state(heat_state, vk_ctx; gpu_backed_for_next=_wand_gpu_backed[])
+        empty!(_wand_pre_voxels)
+        _wand_tp_idx[] = _active_tp_for_mask_edit(stateObjects)
+        _wand_active_id[] = Int(active_id)
+        _wand_stroke_box_min[] = (typemax(Int), typemax(Int), typemax(Int))
+        _wand_stroke_box_max[] = (0, 0, 0)
+
+        initial_steps = _wand_initial_steps(K_target)
         theta_val = Float32(heatgdt_theta[])
         HEAT_GDT_LAST_THETA[] = theta_val
-        VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, initial_steps;
-            theta=theta_val, copy_box_to_cpu=true, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=0)
-        _vk_heat_total_steps[] = initial_steps
         HEAT_GDT_LAST_DISPLAY_THETA[] = theta_val
 
-        pet_vol = _find_pet_vol(stateObjects)
-        dil_vox = _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol, cx, cy, cz, edge_params)
-        if dil_vox > 0
-            VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, dil_vox; theta=theta_val, copy_box_to_cpu=true)
-        end
-        
-        # Commit initial seed to seg_vol immediately
-        active_id = UInt32(current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1)
-        if seg_vol !== nothing
-            label_val = eltype(seg_vol)(active_id)
-            VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val)
-        end
-        
-        try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] START: seed+$initial_steps steps DONE at ($cx,$cy,$cz), theta=$theta_val, active=$(_vk_heat_active[]), channel=$(main_event_channel[] !== nothing ? "ok" : "nothing")"); end; catch; end
-        for state in stateObjects
-            obj = state.mainForDisplayObjects
-            if obj === nothing || obj.vulkanTextures === nothing || isempty(obj.vulkanTextures)
-                continue
+        # Clear stale auto-PET dilation carried over from a previous lesion before GPU preview
+        if heatgdt_auto_dilation_active[]
+            heatgdt_auto_dilation_active[] = false
+            if heatgdt_dilation[] != 0
+                heatgdt_dilation[] = 0
             end
-            mask_idx = findfirst(d -> d.name == "Mask" || d.name == "segmentation", state.onScrollData.dataToScroll)
-            if mask_idx !== nothing && mask_idx <= length(obj.vulkanTextures)
-                vk_tex = obj.vulkanTextures[mask_idx]
-                try
-                    
-                    panel_idx = findfirst(s -> s === state, stateObjects)
-                    slice_dim = if (mri_main_multimodal_mode[] && panel_idx in (1, 2, 3, 4)) || (mri_compare_mode[] && panel_idx in (6, 7, 8, 9))
-                        Int(state.onScrollData.dimensionToScroll)
-                    elseif panel_idx in (3, 8)
-                        1 # Sagittal
-                    elseif panel_idx in (4, 9)
-                        2 # Coronal
-                    else
-                        3 # Axial
-                    end
-                    slice_idx = state.currentlyDispDat.sliceNumber - 1
-                    # Render with actual theta_val and active dilation matching 1-Click mode (true WYSIWYG)
-                    VulkanHeatDiffusion.render_slice_to_texture!(heat_state, vk_ctx, vk_tex, slice_dim, slice_idx, active_id;
-                        theta=theta_val, dilation_radius=heatgdt_dilation[])
-                    if obj.vulkanPipelineState !== nothing
-                        obj.vulkanPipelineState.ubo_dirty = true
-                    end
-                catch e
-                    # Ignore slice extraction errors on secondary panels so they don't break the main loop
-                    @debug "[Heat-GDT GPU] Ignoring panel error: $e"
+        end
+
+        # Zero-copy GPU Wand start: clear dirty bbox + seed + initial steps + direct GPU slice render (0 CPU copies)
+        gpu_targets, gpu_panel_indices, _ = _collect_heatgdt_slice_targets(
+            stateObjects, (1, 1, 1), (0, 0, 0); check_box=false
+        )
+        if !isempty(gpu_targets)
+            VulkanHeatDiffusion.seed_and_step_and_render!(
+                heat_state, vk_ctx, cx, cy, cz, initial_steps, gpu_targets, active_id;
+                seed_radius=1, theta=theta_val, dilation_radius=heatgdt_dilation[],
+                spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params
+            )
+            for pidx in gpu_panel_indices
+                p_obj = stateObjects[pidx].mainForDisplayObjects
+                if p_obj !== nothing && p_obj.vulkanPipelineState !== nothing
+                    p_obj.vulkanPipelineState.ubo_dirty = true
                 end
             end
+        else
+            VulkanHeatDiffusion.seed_only!(heat_state, vk_ctx, cx, cy, cz; seed_radius=1, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params)
+            VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, initial_steps;
+                theta=theta_val, copy_box_to_cpu=false, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=0)
         end
+
+        _vk_heat_total_steps[] = initial_steps
+        _vk_heat_last_dispatch[] = time()
+        _wand_stroke_box_min[] = heat_state.current_box_min
+        _wand_stroke_box_max[] = heat_state.current_box_max
+        set_ai_status!("[Heat-GDT GPU] Growing from ($cx,$cy,$cz)...")
+        try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] START: zero-copy seed+$initial_steps steps DONE at ($cx,$cy,$cz), theta=$theta_val, targets=$(length(gpu_targets))"); end; catch; end
     catch e
         _vk_heat_active[] = false
         set_ai_status!("[Heat-GDT GPU] Seed failed: $(sprint(showerror, e))")
         @warn "[Heat-GDT GPU] seed_only! failed" exception=(e, catch_backtrace())
         println("[Heat-GDT START] BLOCKED: seed_only! threw: $(sprint(showerror, e))"); flush(stdout)
-        return
+        return :skip_render
     end
     
     # Start an async loop to continuously grow the lesion while button is held
     @async begin
-        try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] ASYNC LOOP STARTED"); end; catch; end
         tick_count = 0
         while _vk_heat_active[]
-            sleep(0.015) # ~66 Hz
+            sleep(0.015)
             ch = main_event_channel[]
             if ch !== nothing && isopen(ch)
                 put!(ch, MakieEvents.HeatGDTTickEvent())
                 tick_count += 1
-                if tick_count <= 5 || tick_count % 20 == 0
-                    try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] ASYNC: injected tick #$(tick_count)"); end; catch; end
-                end
-            else
-                try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] ASYNC: channel not ready ch=$(ch === nothing ? "nothing" : "ok"), open=$(ch !== nothing ? isopen(ch) : false)"); end; catch; end
             end
         end
-        try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] ASYNC LOOP ENDED (tick_count=$tick_count, _vk_heat_active=$(_vk_heat_active[]))"); end; catch; end
     end
+    return nothing
 end
 
 """
-GPU Heat-GDT: mouse move tick — run a small batch of diffusion steps on the GPU,
-read the full 3D mask back, update seg_vol, mark all panels dirty.
-Debounced to ≥50ms between GPU dispatches (~20 Hz update rate).
+GPU Heat-GDT: interactive tick — zero GPU→CPU transfer; grows/stamps directly on GPU and writes
+visible panels' Mask VkTextures inside a single queue submission.
+Returns `:skip_render` when debounced or capped so the consumer skips redundant VSync swapchain waits.
 """
 function reactToHeatGDTTick(::MakieEvents.HeatGDTTickEvent, stateObjects::Vector{StateDataFields})
     _dbg(msg) = try; open("/tmp/heatgdt_debug.log", "a") do f; println(f, "[$(round(time(), digits=3))] $msg"); end; catch; end
     
     if !_vk_heat_active[]
-        _dbg("SKIP: _vk_heat_active=false")
-        return
+        return :skip_render
     end
     
-    # ── Immediate Stop Check ──
-    btn_down = true  # default: assume button is still down
+    btn_down = true
     try
         btn_down = parentmodule(@__MODULE__).ReactOnMouseClickAndDrag.is_left_button_down[]
-    catch e
-        _dbg("WARN: is_left_button_down check failed: $(sprint(showerror, e))")
-    end
+    catch; end
     if !btn_down
-        _dbg("SKIP: is_left_button_down=false")
-        return
+        return :skip_render
     end
 
-    # ── Debounce: skip if too soon since last dispatch ──
     now = time()
     tick_interval = _current_heat_tick_interval()
     debounce_elapsed = now - _vk_heat_last_dispatch[]
     if debounce_elapsed < tick_interval
-        _dbg("SKIP: debounce elapsed=$(round(debounce_elapsed*1000, digits=1))ms < $(round(tick_interval*1000, digits=1))ms")
-        return
+        return :skip_render
     end
     _vk_heat_last_dispatch[] = now
     
     heat_state = _vk_heat_state[]
     vk_ctx = _vk_heat_ctx[]
     if heat_state === nothing || vk_ctx === nothing
-        _dbg("SKIP: heat_state=$(heat_state === nothing ? "nothing" : "ok"), vk_ctx=$(vk_ctx === nothing ? "nothing" : "ok")")
-        return
+        return :skip_render
     end
     
     try
-        # ── 1. Spacing and target segmentation volume ──
         ct_spacing = try
             stateObjects[1].onScrollData.dataToScrollDims.voxelSize
         catch
@@ -7794,21 +9074,10 @@ function reactToHeatGDTTick(::MakieEvents.HeatGDTTickEvent, stateObjects::Vector
             ct_spacing = (1.0, 1.0, 1.0)
         end
         
-        tp1 = stateObjects[1]
-        seg_vol = nothing
-        for dat in tp1.onScrollData.dataToScroll
-            if (lymph_node_validation_mode[] && dat.name == "Anatomy") || (!lymph_node_validation_mode[] && (dat.name == "Mask" || dat.name == "segmentation"))
-                seg_vol = dat.dat
-                break
-            end
-        end
         active_id = UInt32(current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1)
-        label_val = seg_vol !== nothing ? eltype(seg_vol)(active_id) : Int16(active_id)
-        
         theta_val = Float32(heatgdt_theta[])
         HEAT_GDT_LAST_DISPLAY_THETA[] = theta_val
         
-        # ── 2. Check cursor movement for drag / stroke continuation ──
         vpos = current_viewer_position[]
         cx, cy, cz = vpos[1], vpos[2], vpos[3]
         old_seed = _vk_heat_seed[]
@@ -7818,71 +9087,41 @@ function reactToHeatGDTTick(::MakieEvents.HeatGDTTickEvent, stateObjects::Vector
         
         diff_vol = InferenceClient._heatgdt_diffusivity[]
         max_wand_steps = max(heatgdt_K[], 200)
+        gpu_targets, gpu_panel_indices, _ = _collect_heatgdt_slice_targets(
+            stateObjects, (1, 1, 1), (0, 0, 0); check_box=false
+        )
         
         t0 = time_ns()
+        local steps_this_tick = 0
         if dist_vox >= 2.0
-            # ── DRAG MODE: User moved cursor while holding button — continue lesion at new seed ──
-            # Interpolate points along the path so rapid mouse motion leaves no gaps
             n_pts = max(1, min(10, round(Int, dist_vox / 2.0)))
-            burst_steps = min(clamp(heatgdt_steps_per_frame[], 1, 20), max_wand_steps)
-            mean_sp = (ct_spacing[1] + ct_spacing[2] + ct_spacing[3]) / 3.0
-            R_phys = max(10.0, 3.0 + 2.0 * sqrt(heatgdt_K[] * 0.16) * mean_sp)
-            
+            extra_seeds = NTuple{3, Int}[]
+            sizehint!(extra_seeds, n_pts)
             for step_i in 1:n_pts
                 alpha = step_i / n_pts
                 px = clamp(round(Int, Float64(old_seed[1]) + alpha * (Float64(cx) - Float64(old_seed[1]))), 1, heat_state.width)
                 py = clamp(round(Int, Float64(old_seed[2]) + alpha * (Float64(cy) - Float64(old_seed[2]))), 1, heat_state.height)
                 pz = clamp(round(Int, Float64(old_seed[3]) + alpha * (Float64(cz) - Float64(old_seed[3]))), 1, heat_state.depth)
-                
-                s_boost = 1.0f0
-                edge_params = (0.0f0, 0.0f0, 12.0f0, 0.85f0)
-                if heatgdt_adaptive_contrast[] && diff_vol !== nothing
-                    s_boost = VulkanHeatDiffusion.compute_frontier_edge_scale(
-                        diff_vol, px, py, pz, R_phys, ct_spacing;
-                        sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                    )
-                    if heatgdt_directional_normalization[]
-                        edge_params = VulkanHeatDiffusion.compute_directional_relative_edge_params(
-                            diff_vol, px, py, pz, R_phys, ct_spacing;
-                            sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                        )
-                        if length(edge_params) >= 12 && edge_params[12] > 0.5f0
-                            s_boost = min(s_boost, 1.25f0)
-                        end
-                    else
-                        edge_params = VulkanHeatDiffusion.compute_local_relative_edge_params(
-                            diff_vol, px, py, pz, R_phys, ct_spacing;
-                            sensitivity=heatgdt_sensitivity[], smoothing_sigma=heatgdt_smoothing_sigma[]
-                        )
-                    end
-                end
-                
-                VulkanHeatDiffusion.seed_only!(heat_state, vk_ctx, px, py, pz; seed_radius=1, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params)
-                VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, burst_steps;
-                    theta=theta_val, copy_box_to_cpu=true, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=heatgdt_dilation[])
-                if seg_vol !== nothing
-                    VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val)
-                end
+                push!(extra_seeds, (px, py, pz))
             end
+            steps_this_tick = min(clamp(heatgdt_steps_per_frame[], 1, 20), max_wand_steps)
+            s_boost, edge_params, _ = _compute_heat_edge_controls(diff_vol, cx, cy, cz, heatgdt_K[], ct_spacing; keep_K=true)
+            VulkanHeatDiffusion.step_and_render!(
+                heat_state, vk_ctx, steps_this_tick, gpu_targets, active_id;
+                theta=theta_val, dilation_radius=heatgdt_dilation[],
+                spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params,
+                extra_seeds=extra_seeds, seed_radius=1, union_current=true
+            )
             _vk_heat_seed[] = (cx, cy, cz)
-            _vk_heat_total_steps[] = burst_steps
-            _dbg("DRAG: seed updated to ($cx,$cy,$cz) via $n_pts intermediate points, burst=$burst_steps")
+            _vk_heat_total_steps[] = min(max_wand_steps, _vk_heat_total_steps[] + steps_this_tick)
         else
-            # ── HOLD MODE: Cursor stationary — progressive continuous growth (10 steps per tick) ──
-            if _vk_heat_total_steps[] >= max_wand_steps
-                return  # Maximum safe ceiling reached
-            end
-            
-            steps_per_tick = min(clamp(heatgdt_steps_per_frame[], 1, 20), max_wand_steps - _vk_heat_total_steps[])
-            if steps_per_tick <= 0
-                return
+            steps_this_tick = _wand_steps_per_tick(_vk_heat_total_steps[], max_wand_steps)
+            if steps_this_tick <= 0
+                return :skip_render
             end
             
             s_boost = heat_state.current_s_boost
             edge_params = heat_state.current_edge_params
-            # Progressive relative-edge relaxation when holding inside a strong-edge island:
-            # If enclosed by strong edges (min_dir_peak >= 0.45) and user keeps holding past initial burst,
-            # smoothly lift E_bg and edge_clip toward the surrounding ridge peaks so holding fills the region.
             if _vk_heat_total_steps[] >= 30 && length(edge_params) >= 12 && edge_params[12] < 0.5f0
                 min_p = min(edge_params[1], edge_params[2], edge_params[3], edge_params[4], edge_params[5], edge_params[6])
                 if min_p >= 0.45f0
@@ -7900,124 +9139,61 @@ function reactToHeatGDTTick(::MakieEvents.HeatGDTTickEvent, stateObjects::Vector
                     )
                 end
             end
-            VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, steps_per_tick;
-                theta=theta_val, copy_box_to_cpu=true, spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params, dilation_radius=heatgdt_dilation[])
-            _vk_heat_total_steps[] += steps_per_tick
-            if seg_vol !== nothing
-                VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val)
-            end
-            _dbg("HOLD: steps=+$steps_per_tick (total=$(_vk_heat_total_steps[])/$max_wand_steps)")
+            VulkanHeatDiffusion.step_and_render!(
+                heat_state, vk_ctx, steps_this_tick, gpu_targets, active_id;
+                theta=theta_val, dilation_radius=heatgdt_dilation[],
+                spacing=ct_spacing, s_boost=s_boost, edge_params=edge_params
+            )
+            _vk_heat_total_steps[] += steps_this_tick
         end
         t_gpu = time_ns()
-        
-        _dbg("  GPU done: $(round((t_gpu - t0) / 1e6, digits=2))ms, new_accumulated=$(heat_state.accumulated_steps), box_min=$(heat_state.current_box_min), box_max=$(heat_state.current_box_max)")
-        
-        # ── 100% GPU Overlay Rendering (using theta_val for true WYSIWYG matching 1-Click) ──
-        n_panels_rendered = 0
-        for state in stateObjects
-            obj = state.mainForDisplayObjects
-            if obj === nothing || obj.vulkanTextures === nothing || isempty(obj.vulkanTextures)
-                continue
-            end
-            
-            # Find Mask texture index
-            mask_idx = findfirst(d -> d.name == "Mask" || d.name == "segmentation", state.onScrollData.dataToScroll)
-            if mask_idx !== nothing && mask_idx <= length(obj.vulkanTextures)
-                vk_tex = obj.vulkanTextures[mask_idx]
-                
-                try
-                    # 1=sagittal(X), 2=coronal(Y), 3=axial(Z)
-                    
-                    panel_idx = findfirst(s -> s === state, stateObjects)
-                    slice_dim = if (mri_main_multimodal_mode[] && panel_idx in (1, 2, 3, 4)) || (mri_compare_mode[] && panel_idx in (6, 7, 8, 9))
-                        Int(state.onScrollData.dimensionToScroll)
-                    elseif panel_idx in (3, 8)
-                        1 # Sagittal
-                    elseif panel_idx in (4, 9)
-                        2 # Coronal
-                    else
-                        3 # Axial
-                    end
-                    slice_idx = state.currentlyDispDat.sliceNumber - 1  # 0-indexed for shader
-                    
-                    active_id = UInt32(current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1)
-                    
-                    # Render with actual theta_val and active dilation matching 1-Click mode (true WYSIWYG)
-                    VulkanHeatDiffusion.render_slice_to_texture!(heat_state, vk_ctx, vk_tex, slice_dim, slice_idx, active_id;
-                        theta=theta_val, dilation_radius=heatgdt_dilation[])
-                    
-                    if obj.vulkanPipelineState !== nothing
-                        obj.vulkanPipelineState.ubo_dirty = true
-                    end
-                    n_panels_rendered += 1
-                catch e
-                    _dbg("  Panel render ERROR: $(sprint(showerror, e))")
-                end
+
+        bmin = heat_state.current_box_min
+        bmax = heat_state.current_box_max
+        prev_min = _wand_stroke_box_min[]
+        prev_max = _wand_stroke_box_max[]
+        _wand_stroke_box_min[] = (min(prev_min[1], bmin[1]), min(prev_min[2], bmin[2]), min(prev_min[3], bmin[3]))
+        _wand_stroke_box_max[] = (max(prev_max[1], bmax[1]), max(prev_max[2], bmax[2]), max(prev_max[3], bmax[3]))
+
+        for pidx in gpu_panel_indices
+            p_obj = stateObjects[pidx].mainForDisplayObjects
+            if p_obj !== nothing && p_obj.vulkanPipelineState !== nothing
+                p_obj.vulkanPipelineState.ubo_dirty = true
             end
         end
-        t_render = time_ns()
-        
-        gpu_ms = (t_gpu - t0) / 1e6
-        render_ms = (t_render - t_gpu) / 1e6
-        total_ms = (t_render - t0) / 1e6
-        
-        _dbg("  Render done: $(n_panels_rendered) panels, theta=$(theta_val), total=$(round(total_ms, digits=2))ms (gpu=$(round(gpu_ms, digits=2)), render=$(round(render_ms, digits=2)))")
-        
-        steps_this_tick = (dist_vox >= 2.0) ? burst_steps : steps_per_tick
-        log_line = "[Heat-GDT GPU Tick] steps=$(steps_this_tick), total_steps=$(_vk_heat_total_steps[]), theta=$(theta_val), total=$(round(total_ms, digits=2))ms (gpu=$(round(gpu_ms, digits=2)), slice_render=$(round(render_ms, digits=2)))"
+
+        total_ms = (t_gpu - t0) / 1e6
         if PERF_LOG[]
-            println(log_line)
+            println("[Heat-GDT GPU Tick] steps=$(steps_this_tick), total_steps=$(_vk_heat_total_steps[]), theta=$(theta_val), fused=$(round(total_ms, digits=2))ms, panels=$(length(gpu_targets))")
         end
-        try; open("/tmp/heatgdt_perf.log", "a") do f; println(f, log_line); end; catch; end
-        
-        # Yield to allow GLMakie renderloop to poll events (e.g. mouse release) and swap buffers
+        try; open("/tmp/heatgdt_perf.log", "a") do f; println(f, "[Heat-GDT GPU Tick] steps=$(steps_this_tick), total_steps=$(_vk_heat_total_steps[]), theta=$(theta_val), fused=$(round(total_ms, digits=2))ms, panels=$(length(gpu_targets))"); end; catch; end
         yield()
+        return nothing
     catch e
         _dbg("TICK EXCEPTION: $(sprint(showerror, e))$(sprint(Base.show_backtrace, catch_backtrace()))")
-        try; open("/tmp/heatgdt_perf.log", "a") do f; println(f, "Tick failed: ", e); end; catch; end
         @warn "[Heat-GDT GPU] Tick failed" exception=(e, catch_backtrace())
+        return :skip_render
     end
 end
 
 """
-GPU Heat-GDT: mouse release — final commit of GPU heat tensor to discrete labels in seg_vol.
-
-The GPU heat tensor is thresholded at `HEAT_GDT_COMMIT_THETA` and every voxel above that
-threshold is written as an integer label (`active_id`) into the shared 3D `seg_vol` array.
-This converts the continuous floating-point heat field into a discrete segmentation mask.
-
-After commit, `HEAT_GDT_COMMIT_THETA` and `HEAT_GDT_LAST_DISPLAY_THETA` are refreshed
-to their default values, ready for the next grow operation.
+GPU Heat-GDT: mouse release — final commit of GPU heat tensor to discrete labels in seg_vol,
+syncing TP cache, undo history, lesion edits recorder, and any post-hoc auto-dilation.
 """
 function reactToHeatGDTStop(::MakieEvents.HeatGDTStopEvent, stateObjects::Vector{StateDataFields})
-    if !_vk_heat_active[]; return; end
+    if !_vk_heat_active[]; return :skip_render; end
     _vk_heat_active[] = false
     
     heat_state = _vk_heat_state[]
     vk_ctx = _vk_heat_ctx[]
-    if heat_state === nothing || vk_ctx === nothing; return; end
+    if heat_state === nothing || vk_ctx === nothing; return :skip_render; end
     
-    # Snapshot the commit theta and display theta at the moment of release
-    # The user requested to keep ONLY the part that is visible at the moment of mouse release.
-    # To prevent the lesion from "growing after release" due to human reaction time (~200ms) 
-    # and rendering lag, we calculate the effective theta from a slightly earlier time.
     elapsed = time() - _vk_heat_start_time[]
-    effective_elapsed = max(0.0, elapsed - 0.2) # 200ms reaction time compensation
-    
-    # Use the base heatgdt_theta for commit — NOT the display ramp.
-    # The display ramp (HEAT_DISPLAY_RAMP_START * exp(-rate * t)) is for progressive visual reveal only.
-    # Previously, short clicks committed with a very high threshold (0.3-0.5) resulting in only ~7 voxels.
-    # Now we always commit at the user-configured theta (default 0.001), so quick clicks still produce
-    # a reasonably sized lesion from whatever diffusion steps ran during the hold.
     commit_theta = Float32(heatgdt_theta[])
     last_display_theta = HEAT_GDT_LAST_DISPLAY_THETA[]
     total_steps = _vk_heat_total_steps[]
     
     try
-        # ── GPU → CPU: read back heat tensor via staging buffer ──
-        # The heat field is a 3D float32 tensor on the GPU.  We read back the
-        # bounding-box region around the seed into a CPU-mapped staging buffer,
-        # then threshold at HEAT_GDT_COMMIT_THETA to produce discrete labels.
         tp1 = stateObjects[1]
         seg_vol = nothing
         for dat in tp1.onScrollData.dataToScroll
@@ -8027,60 +9203,108 @@ function reactToHeatGDTStop(::MakieEvents.HeatGDTStopEvent, stateObjects::Vector
             end
         end
         
+        local wand_pre_union_box = nothing
+        local wand_umin_ci = nothing
+        local wand_umax_ci = nothing
+        local wand_target_id = 0
+        local wand_tp_idx = _active_tp_for_mask_edit(stateObjects)
+        local wand_is_anat = lymph_node_validation_mode[]
+        local wand_prev_heat = _wand_pre_snapshot[]
+        local raw_u_w = nothing
+        local used_gpu_targets = false
+        local gpu_panel_indices = Int[]
+        local target_tex_name = wand_is_anat ? "Anatomy" : "Mask"
+
         if seg_vol !== nothing
             active_id = current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1
+            wand_target_id = Int(active_id)
             label_val = eltype(seg_vol)(active_id)
             
-            # Save undo state for post-hoc size adjustment
-            box_min = heat_state.current_box_min
-            box_max = heat_state.current_box_max
-            HEAT_GDT_UNDO_BOX_MIN[] = CartesianIndex(box_min[1], box_min[2], box_min[3])
-            HEAT_GDT_UNDO_BOX_MAX[] = CartesianIndex(box_max[1], box_max[2], box_max[3])
-            HEAT_GDT_UNDO_LABELS[] = copy(seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]])
-            HEAT_GDT_LAST_SEG_VOL[] = seg_vol
-            HEAT_GDT_LAST_TARGET_ID[] = UInt16(active_id)
-            
-            # Run 0 additional steps with dilation=0 to inspect un-dilated boundary first
+            # Ensure current_box encompasses entire stroke (including any dragged seeds)
+            s_min = _wand_stroke_box_min[]
+            s_max = _wand_stroke_box_max[]
+            w_s, h_s, d_s = size(seg_vol)
+            if s_min[1] <= s_max[1]
+                cur_bmin = heat_state.current_box_min
+                cur_bmax = heat_state.current_box_max
+                heat_state.current_box_min = (clamp(min(cur_bmin[1], s_min[1]), 1, w_s), clamp(min(cur_bmin[2], s_min[2]), 1, h_s), clamp(min(cur_bmin[3], s_min[3]), 1, d_s))
+                heat_state.current_box_max = (clamp(max(cur_bmax[1], s_max[1]), 1, w_s), clamp(max(cur_bmax[2], s_max[2]), 1, h_s), clamp(max(cur_bmax[3], s_max[3]), 1, d_s))
+            end
+
+            # End-of-stroke single extraction at commit_theta + PET auto-dilation check
             VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, 0;
-                theta=commit_theta, copy_box_to_cpu=true, dilation_radius=0)
+                theta=commit_theta, copy_box_to_cpu=true, union_current=true, dilation_radius=0)
 
             diff_vol = InferenceClient._heatgdt_diffusivity[]
             pet_vol = _find_pet_vol(stateObjects)
             seed_pos = _vk_heat_seed[]
-            dil_vox = _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol,
-                seed_pos[1], seed_pos[2], seed_pos[3], heat_state.current_edge_params)
-            if dil_vox > 0
+            is_real_hs = heat_state isa VulkanHeatDiffusion.HeatDiffusionState
+            dil_vox = is_real_hs ? _maybe_auto_set_pet_dilation!(heat_state, diff_vol, pet_vol,
+                seed_pos[1], seed_pos[2], seed_pos[3], heat_state.current_edge_params) : heatgdt_dilation[]
+            if is_real_hs && dil_vox > 0
                 VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, dil_vox;
                     theta=commit_theta, copy_box_to_cpu=true)
             end
 
+            # Start/Tick never modified seg_vol on GPU path, so seg_vol still holds pristine pre-stroke labels
+            box_min = heat_state.current_box_min
+            box_max = heat_state.current_box_max
+            pre_box_local = Int16.(seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]])
+            wand_umin_ci = CartesianIndex(box_min[1], box_min[2], box_min[3])
+            wand_umax_ci = CartesianIndex(box_max[1], box_max[2], box_max[3])
+            wand_pre_union_box = pre_box_local
+
+            HEAT_GDT_UNDO_BOX_MIN[] = wand_umin_ci
+            HEAT_GDT_UNDO_BOX_MAX[] = wand_umax_ci
+            HEAT_GDT_UNDO_LABELS[] = UInt16.(max.(0, pre_box_local))
+            HEAT_GDT_LAST_SEG_VOL[] = seg_vol
+            HEAT_GDT_LAST_TARGET_ID[] = UInt16(active_id)
+
             HEAT_GDT_LAST_THETA[] = commit_theta
             HEAT_GDT_LAST_K[] = max(total_steps, heatgdt_K[])
 
-            # ── Discrete mask commit: float heat → integer labels ──
-            # apply_box_mask_to_segvol! reads the staging buffer and writes label_val
-            # into seg_vol[x,y,z] wherever the (possibly dilated) mask is active.
             vox_count = VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=commit_theta)
-            
-            println("[Heat-GDT STOP] Committed to seg_vol: commit_theta=$(commit_theta), label=$(active_id), voxels=$(vox_count), total_steps=$(total_steps), elapsed=$(round(elapsed, digits=2))s, last_display_theta=$(last_display_theta)"); flush(stdout)
+            raw_u_w = is_real_hs ? VulkanHeatDiffusion.read_heat_box_to_cpu(heat_state, vk_ctx) : nothing
+            _kick_posthoc_rank_cache_async!(raw_u_w, seg_vol, box_min, box_max, label_val, seed_pos, HEAT_GDT_LAST_SPACING[])
+
+            gpu_targets, gpu_panel_indices, target_tex_name = _collect_heatgdt_slice_targets(
+                stateObjects, box_min, box_max; check_box=true
+            )
+            if !isempty(gpu_targets)
+                VulkanHeatDiffusion.render_slices_to_textures!(
+                    heat_state, vk_ctx, gpu_targets, UInt32(active_id);
+                    source=:mask, theta=0.5f0, dilation_radius=0,
+                    use_box=true, box_min=box_min, box_max=box_max
+                )
+                _sync_heatgdt_display_slices_mem!(stateObjects, gpu_panel_indices, seg_vol, target_tex_name)
+                used_gpu_targets = true
+            end
+            println("[Heat-GDT STOP] Committed to seg_vol: commit_theta=$(commit_theta), label=$(active_id), voxels=$(vox_count), total_steps=$(total_steps), elapsed=$(round(elapsed, digits=2))s"); flush(stdout)
+        end
+        empty!(_wand_pre_voxels)
+        _wand_pre_snapshot[] = nothing
+        _wand_gpu_backed[] = false
+
+        if wand_umin_ci !== nothing && wand_umax_ci !== nothing && wand_pre_union_box !== nothing && seg_vol !== nothing
+            _push_mask_box_undo!(
+                "Heat-GDT Wand (lesion $wand_target_id)",
+                wand_tp_idx, wand_target_id, wand_is_anat, seg_vol,
+                wand_umin_ci, wand_umax_ci, wand_pre_union_box, stateObjects;
+                heat_prev=wand_prev_heat, restore_heat=true, revert_recorder=true
+            )
         end
         
-        # Re-extract 2D slices from the modified 3D seg_vol.
-        # currentlyDispDat contains a materialized COPY of the 2D slice, so simply
-        # setting isSliceChanged = true would upload stale (pre-commit) data.
-        # _force_texture_upload! re-slices from the 3D volume and populates
-        # currentlyDispDat with the updated data before the consumer uploads.
-        for (pi, state) in enumerate(stateObjects)
-            try
-                _force_texture_upload!(stateObjects, pi)
-            catch e
-                # Fallback: just mark dirty (will show stale data until next scroll)
-                state.isSliceChanged = true
-                @debug "[Heat-GDT STOP] _force_texture_upload! failed for panel $pi: $e"
+        if !used_gpu_targets
+            for (pi, state) in enumerate(stateObjects)
+                try
+                    _force_texture_upload!(stateObjects, pi)
+                catch e
+                    state.isSliceChanged = true
+                    @debug "[Heat-GDT STOP] _force_texture_upload! failed for panel $pi: $e"
+                end
             end
         end
         
-        # ── Sync discrete mask to TP cache (for autosave/HDF5 persistence) ──
         if seg_vol !== nothing
             tp_idx = if mri_main_multimodal_mode[]
                 p_act = current_hovered_panel[]
@@ -8092,12 +9316,15 @@ function reactToHeatGDTStop(::MakieEvents.HeatGDTStopEvent, stateObjects::Vector
                 haskey(tp_data_cache, tp_idx) ? tp_data_cache[tp_idx] : nothing
             end
             if entry !== nothing
+                bmin_s = heat_state.current_box_min
+                bmax_s = heat_state.current_box_max
+                rx_s = bmin_s[1]:bmax_s[1]; ry_s = bmin_s[2]:bmax_s[2]; rz_s = bmin_s[3]:bmax_s[3]
                 if lymph_node_validation_mode[]
                     if entry.anat_i16 !== seg_vol && entry.anat_i16 !== nothing
-                        entry.anat_i16 .= seg_vol
+                        @views entry.anat_i16[rx_s, ry_s, rz_s] .= seg_vol[rx_s, ry_s, rz_s]
                     end
                     if entry.anatomy !== seg_vol && entry.anatomy !== nothing
-                        entry.anatomy .= UInt16.(max.(0, seg_vol))
+                        @views entry.anatomy[rx_s, ry_s, rz_s] .= UInt16.(max.(0, seg_vol[rx_s, ry_s, rz_s]))
                     end
                     mark_tp_anatomy_dirty!(tp_idx)
                     active_id_int = current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1
@@ -8105,12 +9332,12 @@ function reactToHeatGDTStop(::MakieEvents.HeatGDTStopEvent, stateObjects::Vector
                     invalidate_and_recompute_lesion_metrics_async!(active_id_int, tp_idx, entry.anat_i16 !== nothing ? entry.anat_i16 : seg_vol)
                 else
                     if entry.mask isa Array{Int8, 3}
-                        entry.mask .= clamp.(seg_vol, Int8(-128), Int8(127))
+                        @views entry.mask[rx_s, ry_s, rz_s] .= clamp.(seg_vol[rx_s, ry_s, rz_s], Int8(-128), Int8(127))
                     elseif entry.mask !== seg_vol
-                        entry.mask .= seg_vol
+                        @views entry.mask[rx_s, ry_s, rz_s] .= seg_vol[rx_s, ry_s, rz_s]
                     end
                     if entry.mask_i16 !== seg_vol
-                        entry.mask_i16 .= seg_vol
+                        @views entry.mask_i16[rx_s, ry_s, rz_s] .= seg_vol[rx_s, ry_s, rz_s]
                     end
                     mark_tp_mask_dirty!(tp_idx)
                     active_id_int = current_active_lesion_id[] > 0 ? current_active_lesion_id[] : 1
@@ -8119,22 +9346,30 @@ function reactToHeatGDTStop(::MakieEvents.HeatGDTStopEvent, stateObjects::Vector
                     try
                         LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
                         s_pos = _vk_heat_seed[]
+                        raw_org_w = raw_u_w !== nothing ? (bmin_s[1], bmin_s[2], bmin_s[3]) : nothing
                         LER.record_heatgdt_event!(tp_idx, Int(active_id_int), s_pos, seg_vol;
                             theta=commit_theta, K=HEAT_GDT_LAST_K[], dilation=heatgdt_dilation[],
-                            smoothing=heatgdt_smoothing_sigma[], edge_modality=string(heatgdt_edge_modality[]))
+                            auto_dilation=heatgdt_auto_dilation_active[],
+                            smoothing=heatgdt_smoothing_sigma[], edge_modality=string(heatgdt_edge_modality[]),
+                            posthoc_offset=0.0,
+                            adaptive_contrast=heatgdt_adaptive_contrast[],
+                            directional_normalization=heatgdt_directional_normalization[],
+                            sensitivity=heatgdt_sensitivity[],
+                            s_boost=(heat_state !== nothing ? heat_state.current_s_boost : 1.0f0),
+                            mode="wand",
+                            raw_heat_box=raw_u_w,
+                            raw_box_origin=raw_org_w)
                     catch e
                         @warn "LesionEditsRecorder record_heatgdt_event! failed (wand): $e"
                     end
                 end
             end
             
-            # ── Synchronize Heat-GDT lesion mask across all MRI modalities ──
             if (tp_idx in mri_compare_tps || mri_main_multimodal_mode[] || mri_compare_mode[])
                 b_min = heat_state.current_box_min
                 b_max = heat_state.current_box_max
                 bbox_heat = (b_min[1]:b_max[1], b_min[2]:b_max[2], b_min[3]:b_max[3])
                 sync_mri_mask_across_modalities!(tp_idx, bbox_heat)
-                
                 for pi in 1:length(stateObjects)
                     try
                         _force_texture_upload!(stateObjects, pi)
@@ -8147,17 +9382,47 @@ function reactToHeatGDTStop(::MakieEvents.HeatGDTStopEvent, stateObjects::Vector
         if PERF_LOG[]
             println("[Heat-GDT GPU] Complete: $(total_steps) steps, commit_theta=$(commit_theta), elapsed=$(round(elapsed, digits=2))s"); flush(stdout)
         end
-        try; open("/tmp/heatgdt_debug.log", "a") do f
-            println(f, "[$(round(time(), digits=3))] STOP: steps=$(total_steps), commit_theta=$(commit_theta), display_theta=$(last_display_theta), elapsed=$(round(elapsed, digits=2))s")
-        end; catch; end
     catch e
         @warn "[Heat-GDT GPU] Stop/commit failed" exception=(e, catch_backtrace())
         set_ai_status!("[Heat-GDT GPU] Commit failed: $(sprint(showerror, e))")
     end
     
-    # ── Refresh constants for next operation ──
-    HEAT_GDT_COMMIT_THETA[] = heatgdt_theta[]           # Reset to default
-    HEAT_GDT_LAST_DISPLAY_THETA[] = HEAT_DISPLAY_RAMP_START  # Reset to ramp start
+    HEAT_GDT_COMMIT_THETA[] = heatgdt_theta[]
+    HEAT_GDT_LAST_DISPLAY_THETA[] = HEAT_DISPLAY_RAMP_START
+    heatgdt_posthoc_size_offset[] = 0.0
+    return nothing
+end
+
+function reactToHeatGDTSliderScroll(event::MakieEvents.HeatGDTSliderScrollEvent, stateObjects::Vector{StateDataFields})
+    dir = event.scroll_delta > 0 ? 1 : (event.scroll_delta < 0 ? -1 : 0)
+    dir == 0 && return nothing
+    if event.kind === :size
+        step = dir * (event.coarse ? 1.0 : 0.5)
+        new_off = round(clamp(heatgdt_posthoc_size_offset[] + step, -10.0, 6.0); digits=1)
+        if abs(heatgdt_posthoc_size_offset[] - new_off) > 1.0e-6
+            heatgdt_posthoc_size_offset[] = new_off
+        else
+            notify(heatgdt_posthoc_size_offset)
+        end
+        new_theta = _compute_posthoc_theta(heatgdt_theta[], new_off)
+        has_state = HEAT_GDT_LAST_SEG_VOL[] !== nothing && isassigned(HEAT_GDT_UNDO_LABELS) &&
+                    isassigned(HEAT_GDT_UNDO_BOX_MIN) && isassigned(HEAT_GDT_UNDO_BOX_MAX) &&
+                    (_heatgdt_posthoc_rank_cache[] !== nothing || (_vk_heat_state[] !== nothing && _vk_heat_state[].staging_box_ptr != C_NULL))
+        if has_state
+            reactToHeatGDTPosthocSize(MakieEvents.HeatGDTPosthocSizeEvent(new_theta, new_off), stateObjects)
+        else
+            try
+                sign_s = new_off >= 0 ? "+" : ""
+                set_ai_status!("[Heat-GDT] Size ± offset: $(sign_s)$(new_off)")
+            catch; end
+        end
+        return new_off
+    elseif event.kind === :dilation
+        new_dil = clamp(Int(heatgdt_dilation[]) + dir, 0, 3)
+        reactToHeatGDTDilationChange(MakieEvents.HeatGDTDilationChangeEvent(new_dil), stateObjects)
+        return new_dil
+    end
+    return nothing
 end
 
 function reactToHeatGDTPosthocSize(event::MakieEvents.HeatGDTPosthocSizeEvent, stateObjects::Vector{StateDataFields})
@@ -8165,49 +9430,145 @@ function reactToHeatGDTPosthocSize(event::MakieEvents.HeatGDTPosthocSizeEvent, s
         @warn "No post-hoc HeatGDT state available."
         return
     end
-    
-    heat_state = _vk_heat_state[]
-    vk_ctx = _vk_heat_ctx[]
-    if heat_state === nothing || heat_state.staging_box_ptr == C_NULL
-        @warn "No valid GPU staging buffer found for post-hoc size adjustment."
-        return
-    end
+    # Ensure any pending dilation finalizer refreshes rank_cache before rank-based resize
+    flush_posthoc_finalize!(skip_action="posthoc_size")
 
     seg_vol = HEAT_GDT_LAST_SEG_VOL[]
-    new_theta = event.new_theta
-    label_val = eltype(seg_vol)(HEAT_GDT_LAST_TARGET_ID[])
-    
+    target_id = Int(HEAT_GDT_LAST_TARGET_ID[])
+    label_val = eltype(seg_vol)(target_id)
     box_min = HEAT_GDT_UNDO_BOX_MIN[]
     box_max = HEAT_GDT_UNDO_BOX_MAX[]
+    bmin_t = (Int(box_min[1]), Int(box_min[2]), Int(box_min[3]))
+    bmax_t = (Int(box_max[1]), Int(box_max[2]), Int(box_max[3]))
+    heat_state = _vk_heat_state[]
+    vk_ctx = _vk_heat_ctx[]
+    rc = _heatgdt_posthoc_rank_cache[]
 
-    # 1. Restore the region to its original pre-commit state
-    seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]] .= HEAT_GDT_UNDO_LABELS[]
-    
-    # 2. Re-extract + re-dilate on GPU at the new threshold, then apply
-    if vk_ctx !== nothing
-        VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, heatgdt_dilation[];
-            theta=new_theta, copy_box_to_cpu=true)
+    new_theta = event.new_theta
+    slider_v = event.slider_val !== nothing ? Float64(event.slider_val) : Float64(heatgdt_posthoc_size_offset[])
+
+    # Capture pre-adjustment mask patch & post-hoc state for Ctrl+Z undo (with pre-scroll offset)
+    prev_offset = (rc !== nothing && rc.n0 > 0) ? let
+        cur_n = count(==(label_val), @view seg_vol[bmin_t[1]:bmax_t[1], bmin_t[2]:bmax_t[2], bmin_t[3]:bmax_t[3]])
+        cur_n <= rc.n0 ? clamp(10.0 * ((cbrt(Float64(max(1, cur_n))) - 1.0) / max(1.0e-6, cbrt(Float64(rc.n0)) - 1.0) - 1.0), -10.0, 0.0) :
+                         clamp(6.0 * (cbrt(Float64(cur_n)) - cbrt(Float64(rc.n0))) / max(1.0e-6, max(cbrt(Float64(rc.n0)) * 2.0, cbrt(Float64(rc.n0)) + 4.0) - cbrt(Float64(rc.n0))), 0.0, 6.0)
+    end : Float64(heatgdt_posthoc_size_offset[])
+    prev_heat = _capture_heatgdt_undo_state(heat_state, vk_ctx)
+    if prev_heat !== nothing
+        prev_heat = _HeatGDTUndoState(
+            prev_heat.seg_vol, prev_heat.target_id, prev_heat.box_min, prev_heat.box_max,
+            prev_heat.undo_labels, prev_heat.rank_cache, prev_heat.last_theta,
+            prev_heat.commit_theta, prev_heat.last_display_theta, prev_heat.last_K,
+            prev_heat.last_spacing, prev_offset, prev_heat.dilation, prev_heat.smoothing,
+            prev_heat.u_box, prev_heat.seed_xyz, prev_heat.s_boost, prev_heat.edge_params,
+            prev_heat.accumulated_steps, false
+        )
     end
-    vox_count = VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=new_theta)
-    
-    println("[Heat-GDT Post-Hoc] Re-applied mask with theta=$(new_theta), dilation=$(heatgdt_dilation[]), voxels=$(vox_count)")
-    
+    pre_box_patch = Int16.(seg_vol[bmin_t[1]:bmax_t[1], bmin_t[2]:bmax_t[2], bmin_t[3]:bmax_t[3]])
+    tp_undo = _active_tp_for_mask_edit(stateObjects)
+    rec_ev_before_ph = 0
+    try
+        rec_ev_before_ph = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder.get_pending_event_count(tp_undo, target_id)
+    catch; end
+
+    local vox_count::Int = 0
+    local deferred_gpu_only_posthoc::Bool = false
+    if rc !== nothing && rc.box_min == box_min && rc.box_max == box_max && rc.n0 > 0
+        target_n = _compute_posthoc_target_count(rc.n0, rc.n0 + length(rc.outer_order), slider_v)
+        vox_count = _apply_posthoc_rank_mask!(seg_vol, HEAT_GDT_UNDO_LABELS[], rc, target_n, label_val)
+        if target_n <= rc.n0
+            u_bnd = rc.u_box[rc.inner_order[target_n]]
+            new_theta = clamp(max(u_bnd, heatgdt_theta[]), 1.0f-6, 0.98f0)
+        elseif !isempty(rc.outer_order)
+            out_idx = min(length(rc.outer_order), max(1, target_n - rc.n0))
+            new_theta = clamp(rc.u_box[rc.outer_order[out_idx]], 1.0f-6, 0.98f0)
+        end
+        @debug "[Heat-GDT Post-Hoc] Rank resize offset=$(round(slider_v, digits=1)) -> target=$(target_n) (N0=$(rc.n0)), voxels=$(vox_count), theta≈$(round(Float64(new_theta), sigdigits=4))"
+    else
+        if heat_state === nothing || heat_state.staging_box_ptr == C_NULL
+            @warn "No valid GPU staging buffer or rank cache found for post-hoc size adjustment."
+            return
+        end
+        gpu_targets_ph, gpu_panels_ph, _ = _collect_heatgdt_slice_targets(
+            stateObjects, bmin_t, bmax_t; check_box=true
+        )
+        if !isempty(gpu_targets_ph) && vk_ctx !== nothing
+            # Zero-copy GPU post-hoc preview: extract+dilate on GPU + direct Mask VkTexture write (0 CPU transfer)
+            VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, heatgdt_dilation[];
+                theta=new_theta, copy_box_to_cpu=false)
+            VulkanHeatDiffusion.render_slices_to_textures!(
+                heat_state, vk_ctx, gpu_targets_ph, UInt32(target_id);
+                source=:mask, theta=0.5f0, dilation_radius=0,
+                use_box=true, box_min=bmin_t, box_max=bmax_t
+            )
+            for pidx in gpu_panels_ph
+                p_obj = stateObjects[pidx].mainForDisplayObjects
+                if p_obj !== nothing && p_obj.vulkanPipelineState !== nothing
+                    p_obj.vulkanPipelineState.ubo_dirty = true
+                end
+            end
+            deferred_gpu_only_posthoc = true
+        else
+            # Headless / fallback path
+            @views seg_vol[bmin_t[1]:bmax_t[1], bmin_t[2]:bmax_t[2], bmin_t[3]:bmax_t[3]] .= HEAT_GDT_UNDO_LABELS[]
+            if vk_ctx !== nothing
+                VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, heatgdt_dilation[];
+                    theta=new_theta, copy_box_to_cpu=true)
+            end
+            vox_count = something(VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=new_theta), 0)
+            @debug "[Heat-GDT Post-Hoc] Re-applied mask with theta=$(new_theta), dilation=$(heatgdt_dilation[]), voxels=$(vox_count)"
+        end
+    end
+
     # Update theta refs so subsequent dilation / smoothing adjustments reuse new_theta
     HEAT_GDT_COMMIT_THETA[] = new_theta
     HEAT_GDT_LAST_DISPLAY_THETA[] = new_theta
     HEAT_GDT_LAST_THETA[] = new_theta
 
-    # 3. Force texture upload and sync TP cache + MRI views
-    _sync_heatgdt_mask_state!(stateObjects, seg_vol, Int(HEAT_GDT_LAST_TARGET_ID[]), heat_state)
+    # 3. Direct Vulkan shader slice update into Mask VkTextures + bbox-only TP cache sync (< 1 ms)
+    if !deferred_gpu_only_posthoc
+        vk_ok = _update_heatgdt_posthoc_vulkan_preview!(
+            stateObjects, heat_state, vk_ctx, seg_vol, label_val, bmin_t, bmax_t; upload_mask=true
+        )
+        _sync_heatgdt_mask_state!(
+            stateObjects, seg_vol, target_id, heat_state;
+            bbox=(bmin_t, bmax_t), skip_texture_upload=vk_ok, defer_heavy=true
+        )
+    end
     try
-        LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
-        LER.record_posthoc_event!(current_tp_index[], Int(HEAT_GDT_LAST_TARGET_ID[]), "posthoc_size", seg_vol;
-            theta=new_theta, dilation=heatgdt_dilation[], smoothing=heatgdt_smoothing_sigma[])
+        sign_s = slider_v >= 0 ? "+" : ""
+        if deferred_gpu_only_posthoc
+            set_ai_status!("[Heat-GDT] Size $(sign_s)$(round(slider_v, digits=1)) (GPU preview, θ≈$(round(Float64(new_theta), sigdigits=3)))")
+        else
+            set_ai_status!("[Heat-GDT] Size $(sign_s)$(round(slider_v, digits=1)): $(vox_count) voxels")
+        end
     catch; end
+    raw_u_ph = rc !== nothing ? rc.u_box : nothing
+    raw_org_ph = rc !== nothing ? (rc.box_min[1], rc.box_min[2], rc.box_min[3]) : nothing
+    _schedule_posthoc_finalize!(
+        stateObjects, seg_vol, target_id, tp_undo, "posthoc_size",
+        new_theta, heatgdt_dilation[], heatgdt_auto_dilation_active[],
+        heatgdt_smoothing_sigma[], string(heatgdt_edge_modality[]), slider_v,
+        raw_u_ph, raw_org_ph, bmin_t, bmax_t, heat_state, vk_ctx;
+        refresh_rank_cache=false,
+        apply_mask=deferred_gpu_only_posthoc,
+        undo_labels=(deferred_gpu_only_posthoc ? copy(HEAT_GDT_UNDO_LABELS[]) : nothing)
+    )
+    seed_key = rc !== nothing ? rc.seed_xyz : (heat_state !== nothing ? (heat_state.seed_x, heat_state.seed_y, heat_state.seed_z) : (0, 0, 0))
+    _push_mask_box_undo!(
+        "Heat-GDT Size ± ($(round(slider_v, digits=1)))",
+        tp_undo, target_id, lymph_node_validation_mode[], seg_vol,
+        box_min, box_max, pre_box_patch, stateObjects;
+        heat_prev=prev_heat, restore_heat=true, revert_recorder=true,
+        group_key=(:posthoc_size, tp_undo, target_id, seed_key), coalesce_window_s=1.0,
+        recorder_target_events=rec_ev_before_ph
+    )
+    return vox_count
 end
 
 function reactToHeatGDTDilationChange(event::MakieEvents.HeatGDTDilationChangeEvent, stateObjects::Vector{StateDataFields})
     dil_vox = clamp(event.dilation_vox, 0, 3)
+    prev_dil = Int(heatgdt_dilation[])
     heatgdt_auto_dilation_active[] = false
     if heatgdt_dilation[] != dil_vox
         heatgdt_dilation[] = dil_vox
@@ -8228,6 +9589,7 @@ function reactToHeatGDTDilationChange(event::MakieEvents.HeatGDTDilationChangeEv
         catch; end
         return
     end
+    flush_posthoc_finalize!(skip_action="posthoc_dilation")
 
     seg_vol = HEAT_GDT_LAST_SEG_VOL[]
     target_id = Int(HEAT_GDT_LAST_TARGET_ID[])
@@ -8236,28 +9598,69 @@ function reactToHeatGDTDilationChange(event::MakieEvents.HeatGDTDilationChangeEv
 
     box_min = HEAT_GDT_UNDO_BOX_MIN[]
     box_max = HEAT_GDT_UNDO_BOX_MAX[]
+    bmin_t = (Int(box_min[1]), Int(box_min[2]), Int(box_min[3]))
+    bmax_t = (Int(box_max[1]), Int(box_max[2]), Int(box_max[3]))
+    prev_heat = _capture_heatgdt_undo_state(heat_state, vk_ctx)
+    if prev_heat !== nothing
+        prev_heat = _HeatGDTUndoState(
+            prev_heat.seg_vol, prev_heat.target_id, prev_heat.box_min, prev_heat.box_max,
+            prev_heat.undo_labels, prev_heat.rank_cache, prev_heat.last_theta,
+            prev_heat.commit_theta, prev_heat.last_display_theta, prev_heat.last_K,
+            prev_heat.last_spacing, prev_heat.posthoc_offset, prev_dil, prev_heat.smoothing,
+            prev_heat.u_box, prev_heat.seed_xyz, prev_heat.s_boost, prev_heat.edge_params,
+            prev_heat.accumulated_steps, false
+        )
+    end
+    pre_box_patch = Int16.(seg_vol[bmin_t[1]:bmax_t[1], bmin_t[2]:bmax_t[2], bmin_t[3]:bmax_t[3]])
+    tp_undo = _active_tp_for_mask_edit(stateObjects)
+    rec_ev_before_ph = 0
+    try
+        rec_ev_before_ph = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder.get_pending_event_count(tp_undo, target_id)
+    catch; end
 
     # 1. Restore pre-commit background before applying new dilation radius
-    seg_vol[box_min[1]:box_max[1], box_min[2]:box_max[2], box_min[3]:box_max[3]] .= HEAT_GDT_UNDO_LABELS[]
+    @views seg_vol[bmin_t[1]:bmax_t[1], bmin_t[2]:bmax_t[2], bmin_t[3]:bmax_t[3]] .= HEAT_GDT_UNDO_LABELS[]
 
     # 2. Re-dilate on GPU from un-dilated heat field without re-running diffusion steps
     VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, dil_vox; theta=theta_val, copy_box_to_cpu=true)
-    vox_count = VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val)
+    vox_count = something(VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val), 0)
+    heatgdt_posthoc_size_offset[] = 0.0
 
-    # 3. Refresh textures and sync TP cache + multimodal MRI
-    _sync_heatgdt_mask_state!(stateObjects, seg_vol, target_id, heat_state)
-    try
-        LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
-        LER.record_posthoc_event!(current_tp_index[], target_id, "posthoc_dilation", seg_vol;
-            theta=theta_val, dilation=dil_vox, smoothing=heatgdt_smoothing_sigma[])
-    catch; end
+    # 3. Direct Vulkan shader slice update from GPU img_mask + bbox-only TP cache sync
+    vk_ok = _update_heatgdt_posthoc_vulkan_preview!(
+        stateObjects, heat_state, vk_ctx, seg_vol, label_val, bmin_t, bmax_t; upload_mask=false
+    )
+    _sync_heatgdt_mask_state!(
+        stateObjects, seg_vol, target_id, heat_state;
+        bbox=(bmin_t, bmax_t), skip_texture_upload=vk_ok, defer_heavy=true
+    )
+    rc_d = _heatgdt_posthoc_rank_cache[]
+    _schedule_posthoc_finalize!(
+        stateObjects, seg_vol, target_id, tp_undo, "posthoc_dilation",
+        theta_val, dil_vox, false,
+        heatgdt_smoothing_sigma[], string(heatgdt_edge_modality[]), 0.0,
+        (rc_d !== nothing ? rc_d.u_box : nothing),
+        (rc_d !== nothing ? (rc_d.box_min[1], rc_d.box_min[2], rc_d.box_min[3]) : nothing),
+        bmin_t, bmax_t, heat_state, vk_ctx;
+        refresh_rank_cache=true
+    )
+    _push_mask_box_undo!(
+        "Heat-GDT Dilation ($dil_vox vox)",
+        tp_undo, target_id, lymph_node_validation_mode[], seg_vol,
+        box_min, box_max, pre_box_patch, stateObjects;
+        heat_prev=prev_heat, restore_heat=true, revert_recorder=true,
+        group_key=(:posthoc_dilation, tp_undo, target_id, (heat_state.seed_x, heat_state.seed_y, heat_state.seed_z)),
+        coalesce_window_s=1.0, recorder_target_events=rec_ev_before_ph
+    )
     try
         set_ai_status!("[Heat-GDT] Dilation=$(dil_vox) vox ($(vox_count) voxels)")
     catch; end
 end
 
 function reactToHeatGDTSmoothingChange(event::MakieEvents.HeatGDTSmoothingChangeEvent, stateObjects::Vector{StateDataFields})
+    try; flush_posthoc_finalize!(); catch; end
     sigma = Float32(clamp(event.sigma, 0.0f0, 3.0f0))
+    prev_sigma = Float32(heatgdt_smoothing_sigma[])
     if abs(heatgdt_smoothing_sigma[] - sigma) > 1.0f-4
         heatgdt_smoothing_sigma[] = sigma
     end
@@ -8271,19 +9674,42 @@ function reactToHeatGDTSmoothingChange(event::MakieEvents.HeatGDTSmoothingChange
         return
     end
 
+    # Capture GPU + CPU state BEFORE overwriting img_u / diffusivity smoothing
+    has_recent = HEAT_GDT_LAST_SEG_VOL[] !== nothing && isassigned(HEAT_GDT_UNDO_LABELS) &&
+                 isassigned(HEAT_GDT_UNDO_BOX_MIN) && isassigned(HEAT_GDT_UNDO_BOX_MAX) &&
+                 heat_state.seed_x > 0 && heat_state.accumulated_steps > 0
+    prev_heat = nothing
+    pre_old_patch = nothing
+    old_min = nothing
+    old_max = nothing
+    if has_recent
+        seg_pre = HEAT_GDT_LAST_SEG_VOL[]
+        old_min = HEAT_GDT_UNDO_BOX_MIN[]
+        old_max = HEAT_GDT_UNDO_BOX_MAX[]
+        pre_old_patch = Int16.(seg_pre[old_min[1]:old_max[1], old_min[2]:old_max[2], old_min[3]:old_max[3]])
+        gpu_backed = VulkanHeatDiffusion.backup_heat_state_gpu!(heat_state, vk_ctx)
+        prev_heat = _capture_heatgdt_undo_state(heat_state, vk_ctx; gpu_backed_for_next=gpu_backed)
+        if prev_heat !== nothing
+            prev_heat = _HeatGDTUndoState(
+                prev_heat.seg_vol, prev_heat.target_id, prev_heat.box_min, prev_heat.box_max,
+                prev_heat.undo_labels, prev_heat.rank_cache, prev_heat.last_theta,
+                prev_heat.commit_theta, prev_heat.last_display_theta, prev_heat.last_K,
+                prev_heat.last_spacing, prev_heat.posthoc_offset, prev_heat.dilation, prev_sigma,
+                prev_heat.u_box, prev_heat.seed_xyz, prev_heat.s_boost, prev_heat.edge_params,
+                prev_heat.accumulated_steps, prev_heat.gpu_undo_matches
+            )
+        end
+    end
+
     # 1. Apply (or bit-for-bit reverse when sigma <= 0.01) Gaussian smoothing on GPU diffusivity only
     VulkanHeatDiffusion.apply_gaussian_smoothing!(heat_state, vk_ctx, sigma)
 
     # 2. If a recent Heat-GDT lesion exists, re-run diffusion live from its seed with updated smoothing
-    if HEAT_GDT_LAST_SEG_VOL[] !== nothing && isassigned(HEAT_GDT_UNDO_LABELS) &&
-       isassigned(HEAT_GDT_UNDO_BOX_MIN) && isassigned(HEAT_GDT_UNDO_BOX_MAX) &&
-       heat_state.seed_x > 0 && heat_state.accumulated_steps > 0
+    if has_recent
         seg_vol = HEAT_GDT_LAST_SEG_VOL[]
         target_id = Int(HEAT_GDT_LAST_TARGET_ID[])
         label_val = eltype(seg_vol)(HEAT_GDT_LAST_TARGET_ID[])
 
-        old_min = HEAT_GDT_UNDO_BOX_MIN[]
-        old_max = HEAT_GDT_UNDO_BOX_MAX[]
         seg_vol[old_min[1]:old_max[1], old_min[2]:old_max[2], old_min[3]:old_max[3]] .= HEAT_GDT_UNDO_LABELS[]
 
         sx, sy, sz = heat_state.seed_x, heat_state.seed_y, heat_state.seed_z
@@ -8302,17 +9728,49 @@ function reactToHeatGDTSmoothingChange(event::MakieEvents.HeatGDTSmoothingChange
         # Capture updated undo background for the new bounding box (since old bbox was restored above)
         new_min = heat_state.current_box_min
         new_max = heat_state.current_box_max
-        HEAT_GDT_UNDO_BOX_MIN[] = CartesianIndex(new_min[1], new_min[2], new_min[3])
-        HEAT_GDT_UNDO_BOX_MAX[] = CartesianIndex(new_max[1], new_max[2], new_max[3])
+        new_min_ci = CartesianIndex(new_min[1], new_min[2], new_min[3])
+        new_max_ci = CartesianIndex(new_max[1], new_max[2], new_max[3])
+        HEAT_GDT_UNDO_BOX_MIN[] = new_min_ci
+        HEAT_GDT_UNDO_BOX_MAX[] = new_max_ci
         HEAT_GDT_UNDO_LABELS[] = copy(seg_vol[new_min[1]:new_max[1], new_min[2]:new_max[2], new_min[3]:new_max[3]])
 
-        vox_count = VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val)
+        # Build true union pre-smoothing snapshot (combining pre_old_patch over old box with seg_vol over new box)
+        ux0 = min(old_min[1], new_min_ci[1]); uy0 = min(old_min[2], new_min_ci[2]); uz0 = min(old_min[3], new_min_ci[3])
+        ux1 = max(old_max[1], new_min_ci[1]); ux1 = max(ux1, new_max_ci[1])
+        uy1 = max(old_max[2], new_max_ci[2]); uz1 = max(old_max[3], new_max_ci[3])
+        umin_ci = CartesianIndex(ux0, uy0, uz0)
+        umax_ci = CartesianIndex(ux1, uy1, uz1)
+        pre_union_patch = Int16.(seg_vol[ux0:ux1, uy0:uy1, uz0:uz1])
+        @inbounds for kz in old_min[3]:old_max[3], ky in old_min[2]:old_max[2], kx in old_min[1]:old_max[1]
+            pre_union_patch[kx - ux0 + 1, ky - uy0 + 1, kz - uz0 + 1] = pre_old_patch[kx - old_min[1] + 1, ky - old_min[2] + 1, kz - old_min[3] + 1]
+        end
+        tp_undo = _active_tp_for_mask_edit(stateObjects)
+
+        vox_count = something(VulkanHeatDiffusion.apply_box_mask_to_segvol!(heat_state, seg_vol, label_val; theta=theta_val), 0)
+        _refresh_posthoc_rank_cache_from_gpu!(heat_state, vk_ctx, seg_vol, label_val,
+            (sx, sy, sz), ct_spacing)
+        heatgdt_posthoc_size_offset[] = 0.0
         _sync_heatgdt_mask_state!(stateObjects, seg_vol, target_id, heat_state)
         try
             LER = parentmodule(parentmodule(@__MODULE__)).LesionEditsRecorder
-            LER.record_posthoc_event!(current_tp_index[], target_id, "posthoc_smoothing", seg_vol;
-                theta=theta_val, dilation=heatgdt_dilation[], smoothing=sigma)
+            rc_sm = _heatgdt_posthoc_rank_cache[]
+            LER.record_posthoc_event!(tp_undo, target_id, "posthoc_smoothing", seg_vol;
+                theta=theta_val, dilation=heatgdt_dilation[],
+                auto_dilation=heatgdt_auto_dilation_active[],
+                smoothing=sigma,
+                edge_modality=string(heatgdt_edge_modality[]),
+                posthoc_offset=0.0,
+                raw_heat_box=(rc_sm !== nothing ? rc_sm.u_box : nothing),
+                raw_box_origin=(rc_sm !== nothing ? (rc_sm.box_min[1], rc_sm.box_min[2], rc_sm.box_min[3]) : nothing))
         catch; end
+        _push_mask_box_undo!(
+            "Heat-GDT Smoothing (σ=$(round(sigma, digits=2)))",
+            tp_undo, target_id, lymph_node_validation_mode[], seg_vol,
+            umin_ci, umax_ci, pre_union_patch, stateObjects;
+            heat_prev=prev_heat, restore_heat=true, revert_recorder=true,
+            group_key=(:posthoc_smoothing, tp_undo, target_id, (sx, sy, sz)),
+            coalesce_window_s=1.0
+        )
         try
             set_ai_status!("[Heat-GDT] Smoothing σ=$(round(sigma, digits=2)) ($vox_count voxels)")
         catch; end

@@ -61,6 +61,7 @@ const lastLeftClickTimestamp = Ref{Float64}(0.0)
 # Heat-GDT mouse hold tracking
 const _heatgdt_press_start = Ref{Float64}(0.0)
 const _heatgdt_mode_active = Ref{Bool}(false)
+const _last_heatgdt_drag_xy = Ref{Tuple{Float64, Float64}}((-1e9, -1e9))
 const is_left_button_down = Ref{Bool}(false)
 
 # Single-click tracking for lesion mapping / selection
@@ -111,10 +112,15 @@ function registerMouseClickFunctions(window::GLFW.Window, calcD::CalcDimsStruct,
                 window_id = window_id
             ))
             
-            # Heat-GDT GPU: inject tick events while left button held — handler debounces internally
+            # Heat-GDT GPU: throttle cursor-move tick injection (~3px threshold) so mouse jitter does not flood mainChannel
             if mouseStructInstance.isLeftButtonDown && _heatgdt_mode_active[]
-                if !isready(mainChannel) || length(mainChannel.data) < 950
-                    put!(mainChannel, HeatGDTTickEvent())
+                dx_t = Float64(x) - _last_heatgdt_drag_xy[][1]
+                dy_t = Float64(y) - _last_heatgdt_drag_xy[][2]
+                if (dx_t * dx_t + dy_t * dy_t) >= 9.0
+                    _last_heatgdt_drag_xy[] = (Float64(x), Float64(y))
+                    if !isready(mainChannel) || length(mainChannel.data) < 950
+                        put!(mainChannel, HeatGDTTickEvent())
+                    end
                 end
             end
         end
@@ -126,6 +132,26 @@ function registerMouseClickFunctions(window::GLFW.Window, calcD::CalcDimsStruct,
             mouseStructInstance.actualWindowWidth = Int(bW)
             mouseStructInstance.actualWindowHeight = Int(bH)
         catch end
+
+        # Reconcile live modifier refs from actual mouse event mods (heals missed key-release on focus loss)
+        try
+            p_mod = parentmodule(@__MODULE__)
+            if isdefined(p_mod, :ReactOnKeyboard)
+                rk = p_mod.ReactOnKeyboard
+                ctrl_mod = (Int32(mods) & Int32(0x0002)) != 0
+                if !ctrl_mod
+                    rk.is_ctrl_down_ref[] = false
+                    is_left_ctrl_down_ref[] = false
+                end
+                if (Int32(mods) & Int32(0x0004)) == 0
+                    rk.is_alt_down_ref[] = false
+                    is_left_alt_down_ref[] = false
+                end
+                if (Int32(mods) & Int32(0x0001)) == 0
+                    is_shift_down_ref[] = false
+                end
+            end
+        catch; end
         
         # Only update the flag for the button that actually changed
         if button == GLFW.MOUSE_BUTTON_1
@@ -281,6 +307,96 @@ const _last_expert_marked_id = Ref{Int}(0)
 const _last_backed_up_slice = Ref{Tuple{Int,Bool,Int,Int}}((0, false, 0, 0))
 const _cached_tp_idx = Ref{Int}(-1)
 const _cached_tp_entry = Ref{Any}(nothing)
+
+Base.@kwdef mutable struct _BrushStrokeTx
+    tp_idx::Int
+    lesion_id::Int
+    texture_name::String
+    is_ln_or_anat::Bool
+    is_erase::Bool
+    target_mode::Symbol
+    seg_3d_ref::Any = nothing
+    panel_idx::Int = 1
+    pre_vals::Dict{CartesianIndex{3}, Int16} = Dict{CartesianIndex{3}, Int16}()
+    pre_surf_pts::Union{Nothing, Vector{CartesianIndex{3}}} = nothing
+    pre_marr_pts::Union{Nothing, Vector{CartesianIndex{3}}} = nothing
+end
+const _active_brush_tx = Ref{Union{Nothing, _BrushStrokeTx}}(nothing)
+
+@inline function _resolve_3d_vol_for_stroke(tx::_BrushStrokeTx, mainStates::Vector{StateDataFields}, MEH)
+    if tx.seg_3d_ref !== nothing
+        return tx.seg_3d_ref
+    end
+    if 1 <= tx.panel_idx <= length(mainStates)
+        for dat in mainStates[tx.panel_idx].onScrollData.dataToScroll
+            if dat.name == tx.texture_name
+                return dat.dat
+            end
+        end
+    end
+    return nothing
+end
+
+function finalize_active_brush_tx!(mainStates::Vector{StateDataFields})
+    tx = _active_brush_tx[]
+    tx === nothing && return false
+    _active_brush_tx[] = nothing
+
+    MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+    if tx.target_mode == :lesion
+        isempty(tx.pre_vals) && return false
+        vol3d = _resolve_3d_vol_for_stroke(tx, mainStates, MEH)
+        vol3d === nothing && return false
+        changes = Tuple{CartesianIndex{3}, Int16}[]
+        sizehint!(changes, length(tx.pre_vals))
+        @inbounds for (c, pre_v) in tx.pre_vals
+            checkbounds(Bool, vol3d, c) || continue
+            cur_v = Int16(round(Int, vol3d[c]))
+            if cur_v != pre_v
+                push!(changes, (c, pre_v))
+            end
+        end
+        isempty(changes) && return false
+        desc = if tx.is_ln_or_anat
+            (tx.is_erase ? "Erase anatomy stroke" : "Paint anatomy stroke") * " (lesion $(tx.lesion_id))"
+        else
+            (tx.is_erase ? "Erase stroke" : "Paint stroke") * " (lesion $(tx.lesion_id))"
+        end
+        MEH.push_mask_sparse_undo!(desc, tx.tp_idx, tx.lesion_id, tx.is_ln_or_anat, vol3d, changes, mainStates; revert_recorder=true)
+        return true
+    elseif (tx.target_mode == :surface || tx.target_mode == :marrow) && tx.pre_surf_pts !== nothing && tx.pre_marr_pts !== nothing
+        tp_idx = tx.tp_idx
+        lid = tx.lesion_id
+        pre_s = tx.pre_surf_pts
+        pre_m = tx.pre_marr_pts
+        node_name = MEH.get_node_name_for_tp(tp_idx)
+        undo_fn = function()
+            MEH.bone_subsegments_cache[(tp_idx, lid)] = (copy(pre_s), copy(pre_m))
+            if !isempty(node_name)
+                MEH.bone_subsegments_cache[(node_name, lid)] = (copy(pre_s), copy(pre_m))
+            end
+            MEH.mark_bone_subseg_dirty!(tp_idx, lid)
+            MEH.reactToSyncLesion(MEH.SyncLesionEvent(lid, false), mainStates)
+            for s in mainStates
+                s.isSliceChanged = true
+            end
+        end
+        desc = (tx.is_erase ? "Erase bone $(tx.target_mode)" : "Paint bone $(tx.target_mode)") * " (lesion $lid)"
+        MEH.UndoStack.push_undo!(MEH.UndoStack.UndoRecord(desc, undo_fn, time()))
+        return true
+    end
+    return false
+end
+
+@inline function _capture_brush_2d_bbox!(tx::_BrushStrokeTx, twoDim_dat::AbstractMatrix, eff_dim::Int, cur_slice::Int,
+                                        min_bx::Int, max_bx::Int, min_by::Int, max_by::Int)
+    @inbounds for jj in min_by:max_by, ii in min_bx:max_bx
+        c3 = eff_dim == 1 ? CartesianIndex(cur_slice, ii, jj) : (eff_dim == 2 ? CartesianIndex(ii, cur_slice, jj) : CartesianIndex(ii, jj, cur_slice))
+        if !haskey(tx.pre_vals, c3)
+            tx.pre_vals[c3] = Int16(round(Int, twoDim_dat[ii, jj]))
+        end
+    end
+end
 
 @inline _cast_val(::Type{T}, v::Integer) where {T<:Integer} = T(v)
 @inline _cast_val(::Type{T}, v) where {T} = round(T, v)
@@ -458,7 +574,9 @@ function react_to_draw(mouseStructArray::Vector{MouseStruct}, mainStates::Vector
     twoDimDat = stateObject.currentlyDispDat |>
                 (singSl) -> singSl.listOfDataAndImageNames[singSl.nameIndexes[texture.name]]
 
-    is_ctrl = mainStates[1].fieldKeyboardStruct.isCtrlPressed
+    is_ctrl = let p_mod = parentmodule(@__MODULE__)
+        isdefined(p_mod, :ReactOnKeyboard) ? p_mod.ReactOnKeyboard.is_ctrl_down_ref[] : mainStates[1].fieldKeyboardStruct.isCtrlPressed
+    end
     val = stateObject.valueForMasToSet.value
     # Determine the target based on visibility toggles
     MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
@@ -596,6 +714,23 @@ function react_to_draw(mouseStructArray::Vector{MouseStruct}, mainStates::Vector
         
         if cached !== :computing
             surf_pts, marr_pts = cached
+            if _active_brush_tx[] === nothing || _active_brush_tx[].target_mode != target_mode || _active_brush_tx[].tp_idx != tp_idx || _active_brush_tx[].lesion_id != target_id
+                finalize_active_brush_tx!(mainStates)
+                if MEH._pending_brush_finalizer[] === nothing
+                    MEH._pending_brush_finalizer[] = finalize_active_brush_tx!
+                end
+                _active_brush_tx[] = _BrushStrokeTx(
+                    tp_idx = tp_idx,
+                    lesion_id = target_id,
+                    texture_name = texture.name,
+                    is_ln_or_anat = false,
+                    is_erase = is_erase,
+                    target_mode = target_mode,
+                    panel_idx = clickedPanel_idx,
+                    pre_surf_pts = copy(surf_pts),
+                    pre_marr_pts = copy(marr_pts)
+                )
+            end
             painted_set = Set(painted_3d)
             
             # Helper to efficiently filter painted points against the huge cache
@@ -663,6 +798,29 @@ function react_to_draw(mouseStructArray::Vector{MouseStruct}, mainStates::Vector
         nothing
     end
 
+    # Capture original pre-stroke voxels once per continuous mouse stroke for Ctrl+Z undo
+    if MEH._pending_brush_finalizer[] === nothing
+        MEH._pending_brush_finalizer[] = finalize_active_brush_tx!
+    end
+    is_erase_action = (val <= 0 || is_ctrl)
+    if _active_brush_tx[] === nothing || _active_brush_tx[].tp_idx != tp_idx ||
+       _active_brush_tx[].is_ln_or_anat != is_ln_or_anat || _active_brush_tx[].target_mode != :lesion ||
+       _active_brush_tx[].texture_name != texture.name
+        finalize_active_brush_tx!(mainStates)
+        _active_brush_tx[] = _BrushStrokeTx(
+            tp_idx = tp_idx,
+            lesion_id = lesion_id,
+            texture_name = texture.name,
+            is_ln_or_anat = is_ln_or_anat,
+            is_erase = is_erase_action,
+            target_mode = :lesion,
+            panel_idx = clickedPanel_idx
+        )
+    end
+    if checkbounds(Bool, twoDimDat.dat, min_bx:max_bx, min_by:max_by)
+        _capture_brush_2d_bbox!(_active_brush_tx[], twoDimDat.dat, eff_dim, cur_slice, min_bx, max_bx, min_by, max_by)
+    end
+
     # In-place continuous thick-line interpolation
     StrokeRasterization.rasterize_polyline!(twoDimDat.dat, pointsToRasterize, strokeW, toSet)
 
@@ -712,6 +870,11 @@ function react_to_draw(mouseStructArray::Vector{MouseStruct}, mainStates::Vector
                 e
             end
             if entry !== nothing
+                if _active_brush_tx[] !== nothing && _active_brush_tx[].seg_3d_ref === nothing
+                    _active_brush_tx[].seg_3d_ref = is_ln_or_anat ?
+                        (entry.anat_i16 !== nothing ? entry.anat_i16 : entry.anatomy) :
+                        (entry.mask_i16 !== nothing ? entry.mask_i16 : entry.mask)
+                end
                 try
                     if is_ln_mode || texture.name == "Anatomy"
                         if entry.anat_i16 !== nothing && !_is_sharing_vol(entry.anat_i16)
@@ -1462,9 +1625,39 @@ function reactToMouseDrag(mousestr::MouseStruct, mainStates::Vector{StateDataFie
         end
     end # end !isempty(mouseCoords) for panel detection
     
-    # If the right mouse button is released, clear the pan drag state
+    # If the right mouse button is released, finalize move-lesion undo (if active) and clear pan drag state
     if !mousestr.isRightButtonDown
-        for state in mainStates
+        for (p_idx_mv, state) in enumerate(mainStates)
+            if state.moveLesionMode && state.movingLesionID > 0 && state.movingLesionLastDelta != CartesianIndex(0,0,0) && !isempty(state.movingLesionOriginalCoords)
+                try
+                    MEH_mv = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+                    tp_mv = (MEH_mv.compare_mode[] && p_idx_mv >= 5 && MEH_mv.compare_right_tp[] >= 0) ? MEH_mv.compare_right_tp[] : MEH_mv.current_tp_index[]
+                    is_anat_mv = (state.movingLesionSourceName == "Anatomy")
+                    lid_mv = state.movingLesionID
+                    delta_mv = state.movingLesionLastDelta
+                    orig_coords_mv = copy(state.movingLesionOriginalCoords)
+                    orig_set = Set(orig_coords_mv)
+                    sparse_mv = Tuple{CartesianIndex{3}, Int16}[]
+                    for c in orig_coords_mv
+                        push!(sparse_mv, (c, Int16(lid_mv)))
+                        c_new = c + delta_mv
+                        if !(c_new in orig_set)
+                            push!(sparse_mv, (c_new, Int16(0)))
+                        end
+                    end
+                    seg_mv = nothing
+                    for dat in state.onScrollData.dataToScroll
+                        if dat.name == state.movingLesionSourceName
+                            seg_mv = dat.dat
+                            break
+                        end
+                    end
+                    MEH_mv.push_mask_sparse_undo!("Move lesion $lid_mv", tp_mv, lid_mv, is_anat_mv, seg_mv, sparse_mv, mainStates; revert_recorder=false)
+                catch e_mv
+                    @debug "Move lesion undo capture failed: $e_mv"
+                end
+                state.movingLesionLastDelta = CartesianIndex(0,0,0)
+            end
             empty!(state.lastPanDragCoords)
         end
     end
@@ -1511,8 +1704,9 @@ function reactToMouseDrag(mousestr::MouseStruct, mainStates::Vector{StateDataFie
     end
     # --- END MEASUREMENT INTERCEPT (LEFT BUTTON DOWN) ---
 
-    # If the left mouse button is released, clear the paint stroke tail
+    # If the left mouse button is released, clear the paint stroke tail and push stroke undo record
     if !mousestr.isLeftButtonDown
+        finalize_active_brush_tx!(mainStates)
         for state in mainStates
             empty!(state.lastPaintCoords)
         end

@@ -129,8 +129,9 @@ using MedEye3d.LesionMetadataWindow
         # 2a. Verify differential opacity shader constructs are present
         @test occursin("params.MaskColorMask.b > 0.5", frag_code)
         @test occursin("isMapped_Mask = true", frag_code)
-        @test occursin("alpha_Mask = clamp(params.MaskColorMask.r, 0.0, 1.0)", frag_code)
-        @test occursin("alpha_Mask = clamp(params.MaskColorMask.g, 0.0, 1.0)", frag_code)
+        @test occursin("opacScale_Mask = clamp(alpha_Mask * 2.0, 0.0, 2.0)", frag_code)
+        @test occursin("alpha_Mask = clamp(params.MaskColorMask.r * opacScale_Mask, 0.0, 1.0)", frag_code)
+        @test occursin("alpha_Mask = clamp(params.MaskColorMask.g * opacScale_Mask, 0.0, 1.0)", frag_code)
         @test occursin("abs(MaskRes - params.MaskallowedIDs[_aidx]) < 0.1", frag_code)
         @test occursin("mix(baseColor, maskColor, alpha_Mask)", frag_code)
 

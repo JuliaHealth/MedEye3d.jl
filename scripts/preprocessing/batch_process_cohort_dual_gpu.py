@@ -358,9 +358,12 @@ class XnatManager:
 
     def _authenticate(self):
         with self.lock:
+            self.session.cookies.clear()
             r = self.session.get(f"{self.server}/data/JSESSION", auth=(self.alias, self.secret), timeout=30)
             r.raise_for_status()
             jsess = r.text.strip()
+            self._jsessionid = jsess
+            self.session.cookies.clear()
             self.session.cookies.set("JSESSIONID", jsess)
 
     def request(self, method, url, **kwargs):
@@ -418,7 +421,7 @@ class XnatManager:
             return False
 
     def upload_file_streaming(self, uri, local_path, retry_auth=True):
-        """Uploads via curl -T with streaming PUT to handle multi-gigabyte HDF5 archives without buffering."""
+        """Uploads via curl -T reusing the cached JSESSIONID cookie to avoid spawning Tomcat sessions."""
         if not os.path.isfile(local_path):
             return False
         full_url = uri if uri.startswith("http") else f"{self.server}{uri}"
@@ -426,9 +429,11 @@ class XnatManager:
             sep = "&" if "?" in full_url else "?"
             full_url = f"{full_url}{sep}inbody=true"
 
+        jsess = getattr(self, "_jsessionid", None)
+        auth_args = ["-b", f"JSESSIONID={jsess}"] if jsess else ["-u", f"{self.alias}:{self.secret}"]
         cmd = [
             "curl", "-k", "-s", "-w", "%{http_code}",
-            "-u", f"{self.alias}:{self.secret}",
+            *auth_args,
             "-H", "Expect:",
             "--connect-timeout", "30",
             "--speed-time", "60",
@@ -442,7 +447,8 @@ class XnatManager:
         code = res.stdout.strip()[-3:] if res.stdout else ""
 
         if code == "401" and retry_auth:
-            print(f"  [WARN] Got 401, re-authenticating and retrying...")
+            print(f"  [WARN] Got 401, refreshing XNAT JSESSIONID once before retry...", flush=True)
+            self._authenticate()
             return self.upload_file_streaming(uri, local_path, retry_auth=False)
 
         if code not in ("200", "201"):
@@ -695,6 +701,8 @@ def compute_two_stage_registration(ct_img, raw_dir, device="cuda:0", xnat=None, 
         if t2_path and os.path.isfile(t2_path):
             ts_bin = next(
                 (p for p in (
+                    os.path.join(os.environ.get("LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules"), "for_joanna/.local/conda/envs/seg/bin/TotalSegmentator"),
+                    "/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                     "/mnt/big/project_ssd/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                     "/usr/local/bin/TotalSegmentator",
                 ) if os.path.isfile(p)),
@@ -737,6 +745,8 @@ def compute_two_stage_registration(ct_img, raw_dir, device="cuda:0", xnat=None, 
             if not os.path.isfile(ts_t1_path):
                 ts_bin = next(
                     (p for p in (
+                        os.path.join(os.environ.get("LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules"), "for_joanna/.local/conda/envs/seg/bin/TotalSegmentator"),
+                        "/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                         "/mnt/big/project_ssd/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                         "/usr/local/bin/TotalSegmentator",
                     ) if os.path.isfile(p)),
@@ -884,9 +894,24 @@ def layer_and_sanitize_ct_anatomy(ct_shape, raw_dir):
             if reg is not None:
                 pt = af["packed_tensor"][:]
                 masks_dict = reg.get("masks", reg)
-                for name, meta in masks_dict.items():
-                    if not isinstance(meta, dict):
-                        continue
+                lower_names = {k.lower() for k, v in masks_dict.items() if isinstance(v, dict)}
+
+                # Paint coarse unsided masks before bilateral/segmental fine structures so
+                # synthesized union masks (`femur`, `hip`, `kidney`, `liver`) never clobber `_left`/`_right` or segments.
+                def _mask_priority(kv):
+                    ln = kv[0].lower()
+                    is_coarse = (
+                        f"{ln}_left" in lower_names
+                        or f"{ln}_right" in lower_names
+                        or (ln == "liver" and "liver_segment_1" in lower_names)
+                        or (ln == "colon" and "sigmoid_colon" in lower_names)
+                    )
+                    return (0 if is_coarse else 1, ln)
+
+                for name, meta in sorted(
+                    ((k, v) for k, v in masks_dict.items() if isinstance(v, dict)),
+                    key=_mask_priority,
+                ):
                     clean = name.lower()
                     if _is_excluded_non_organ_mask(clean):
                         continue
@@ -911,6 +936,35 @@ def layer_and_sanitize_ct_anatomy(ct_shape, raw_dir):
                             lbl_idx += 1
         if skipped_old_ln > 0:
             print(f"    Skipped {skipped_old_ln} old LN stations from packed tensor (fresh LN results available)")
+    else:
+        seg_dir = os.path.join(raw_dir, "segmentations")
+        if os.path.isdir(seg_dir):
+            print(f"    [Fallback] No packed_anatomical_tensor.h5; layering base NIfTIs from {seg_dir}...")
+            for fn in sorted(os.listdir(seg_dir)):
+                if not fn.endswith(".nii.gz"):
+                    continue
+                clean = fn[:-7].lower()
+                if _is_excluded_non_organ_mask(clean):
+                    continue
+                if has_fresh_ln and _is_lymph_station_name(clean):
+                    continue
+                try:
+                    m_im = sitk.ReadImage(os.path.join(seg_dir, fn))
+                    mask = sitk.GetArrayFromImage(m_im) > 0
+                    if mask.shape == ct_shape and mask.any():
+                        if _is_lung_label_name(clean):
+                            deferred_lungs.append((clean, mask))
+                            continue
+                        max_anat_val = lbl_idx
+                        max_anatomy[mask] = max_anat_val
+                        labels_dict[str(lbl_idx)] = clean
+                        if any(b in clean for b in ["bone", "femur", "hip", "sacrum", "vertebra", "rib", "sternum", "ilium", "ischium", "skull", "mandible"]):
+                            bone_ids.append(lbl_idx)
+                        if any(u in clean for u in ["bladder", "kidney", "lacrimal", "parotid", "submandibular"]):
+                            exclusion_mask[mask] = 1
+                        lbl_idx += 1
+                except Exception as exc:
+                    print(f"    [WARN] Skipping {fn}: {exc}")
 
     # Layer 1.5: Authoritative Lymph Node Stations (`lymph_nodes/` preferred, fallback `final_results_gpu.h5`)
     fresh_ln_count = 0

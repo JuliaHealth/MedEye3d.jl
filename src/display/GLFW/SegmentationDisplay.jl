@@ -28,6 +28,7 @@ const _m2_vk_ref = Ref{Any}(nothing)
 const _current_m2_mode = Ref("Pure PET (Current TP)")
 const _vk_heat_uploaded = Ref(false)  # GPU heat diffusion init flag (module-level so MakieEventHandlers can read it)
 const _heatgdt_warmed_up = Ref(false)  # Warmup flag to ensure Heat-GDT kernels are precompiled at startup
+const _vk_uploaded_diff_id = Ref{UInt}(0)  # Tracks objectid(diff_vol) last uploaded to GPU VRAM
 
 """
     ensure_heatgdt_gpu!(vk_ctx; force_reload=false)::Bool
@@ -52,6 +53,7 @@ function ensure_heatgdt_gpu!(vk_ctx; force_reload=false)::Bool
     end
     
     heat_state = MakieEventHandlers._vk_heat_state[]
+    diff_obj_id = objectid(diff_vol)
     
     # If dimensions changed or re-upload requested, destroy old pipeline
     if heat_state !== nothing && heat_state.is_initialized
@@ -66,8 +68,8 @@ function ensure_heatgdt_gpu!(vk_ctx; force_reload=false)::Bool
             MakieEventHandlers._vk_heat_state[] = nothing
             GC.gc(true)
             _vk_heat_uploaded[] = false
-        elseif heat_state.diffusivity_uploaded && !force_reload
-            _vk_heat_uploaded[] = true
+            _vk_uploaded_diff_id[] = UInt(0)
+        elseif heat_state.diffusivity_uploaded && !force_reload && _vk_heat_uploaded[] && _vk_uploaded_diff_id[] == diff_obj_id && _heatgdt_warmed_up[]
             return true
         end
     end
@@ -82,36 +84,71 @@ function ensure_heatgdt_gpu!(vk_ctx; force_reload=false)::Bool
             println("[HeatDiffusion INIT] Pipeline created OK"); flush(stdout)
         end
         
-        println("[HeatDiffusion INIT] Uploading diffusivity ($(size(diff_vol)))..."); flush(stdout)
-        VulkanHeatDiffusion.upload_diffusivity!(heat_state, vk_ctx, diff_vol)
-        _vk_heat_uploaded[] = true
-        println("[HeatDiffusion INIT] ✅ GPU fully ready — _vk_heat_uploaded=true"); flush(stdout)
+        if !heat_state.diffusivity_uploaded || force_reload || !_vk_heat_uploaded[] || _vk_uploaded_diff_id[] != diff_obj_id
+            println("[HeatDiffusion INIT] Uploading diffusivity ($(size(diff_vol)))..."); flush(stdout)
+            VulkanHeatDiffusion.upload_diffusivity!(heat_state, vk_ctx, diff_vol)
+            _vk_heat_uploaded[] = true
+            _vk_uploaded_diff_id[] = diff_obj_id
+            println("[HeatDiffusion INIT] ✅ GPU fully ready — _vk_heat_uploaded=true"); flush(stdout)
+        end
 
         # ── Startup Warmup & JIT Precompilation ──
-        # Executes a dummy 1-step pass on center coordinates so all GPU shaders,
-        # pipelines, and Julia PDE methods are compiled at startup with zero first-click delay.
+        # Exercises all zero-copy fused Vulkan pipelines and prewarms MakieEventHandlers entrypoints
+        # at startup so the very first click/hold has zero cold-start JIT or pipeline stall.
         if !_heatgdt_warmed_up[]
+            dummy_tex = nothing
             try
                 println("[HeatDiffusion WARMUP] Precompiling Heat-GDT kernels and GPU compute pipeline..."); flush(stdout)
-                dummy_cx = div(w, 2)
-                dummy_cy = div(h, 2)
-                dummy_cz = div(d, 2)
+                dummy_cx = clamp(div(w, 2), 1, w)
+                dummy_cy = clamp(div(h, 2), 1, h)
+                dummy_cz = clamp(div(d, 2), 1, d)
                 dummy_spacing = (1.0, 1.0, 1.0)
                 
-                # Warm up edge analysis and contrast functions (triggers Julia JIT compilation)
+                # Warm up edge analysis and contrast functions
                 s_b = VulkanHeatDiffusion.compute_frontier_edge_scale(diff_vol, dummy_cx, dummy_cy, dummy_cz, 15.0, dummy_spacing; sensitivity=1.0f0)
                 ep = VulkanHeatDiffusion.compute_directional_relative_edge_params(diff_vol, dummy_cx, dummy_cy, dummy_cz, 15.0, dummy_spacing; sensitivity=1.0f0)
+                VulkanHeatDiffusion.compute_local_relative_edge_params(diff_vol, dummy_cx, dummy_cy, dummy_cz, 15.0, dummy_spacing; sensitivity=1.0f0)
                 
-                # Warm up Vulkan compute execution through GPU queue
+                # Warm up legacy + fused zero-copy Vulkan compute & slice render pipelines
                 VulkanHeatDiffusion.seed_only!(heat_state, vk_ctx, dummy_cx, dummy_cy, dummy_cz; seed_radius=1, spacing=dummy_spacing, s_boost=s_b, edge_params=ep)
                 VulkanHeatDiffusion.run_incremental_steps!(heat_state, vk_ctx, 1; theta=0.001f0, copy_box_to_cpu=true, spacing=dummy_spacing, s_boost=s_b, edge_params=ep)
-                
-                # Reset heat state back to clean initial state
+
+                dummy_tex = VulkanTextures.create_vulkan_texture(
+                    vk_ctx, 8, 8, Vulkan.FORMAT_R16_SINT, zeros(Int16, 8, 8);
+                    filter_mode=:nearest, name="Mask"
+                )
+                dummy_tgts = [VulkanHeatDiffusion.SliceRenderTarget(dummy_tex, 3, clamp(dummy_cz - 1, 0, d - 1))]
+                VulkanHeatDiffusion.seed_and_step_and_render!(
+                    heat_state, vk_ctx, dummy_cx, dummy_cy, dummy_cz, 2, dummy_tgts, UInt32(1);
+                    seed_radius=1, theta=0.001f0, dilation_radius=0, spacing=dummy_spacing, s_boost=s_b, edge_params=ep
+                )
+                VulkanHeatDiffusion.step_and_render!(
+                    heat_state, vk_ctx, 2, dummy_tgts, UInt32(1);
+                    theta=0.001f0, dilation_radius=0, spacing=dummy_spacing, s_boost=s_b, edge_params=ep,
+                    extra_seeds=[(dummy_cx, dummy_cy, dummy_cz)], seed_radius=1, union_current=true
+                )
+                VulkanHeatDiffusion.redilate_current_mask!(heat_state, vk_ctx, 1; theta=0.001f0, copy_box_to_cpu=true)
+                VulkanHeatDiffusion.render_slices_to_textures!(
+                    heat_state, vk_ctx, dummy_tgts, UInt32(1);
+                    source=:mask, theta=0.5f0, dilation_radius=0,
+                    use_box=true, box_min=heat_state.current_box_min, box_max=heat_state.current_box_max
+                )
+                VulkanHeatDiffusion.backup_heat_state_gpu!(heat_state, vk_ctx)
+                VulkanHeatDiffusion.restore_heat_state_gpu!(heat_state, vk_ctx)
+                VulkanHeatDiffusion.read_heat_box_to_cpu(heat_state, vk_ctx)
+                VulkanHeatDiffusion.detect_strong_pet_lesion_edges(heat_state, diff_vol, nothing, dummy_cx, dummy_cy, dummy_cz, ep)
+
+                MakieEventHandlers.prewarm_heatgdt!(heat_state, vk_ctx, diff_vol; dummy_tex=dummy_tex)
+                # Reset logical step count while keeping has_dirty_box=true so first stroke clears warmup box
                 heat_state.accumulated_steps = 0
                 _heatgdt_warmed_up[] = true
                 println("[HeatDiffusion WARMUP] ✅ Precompilation complete — first-click latency eliminated!"); flush(stdout)
             catch e
                 @warn "[HeatDiffusion WARMUP] Warmup pass failed (non-fatal): $e"
+            finally
+                if dummy_tex !== nothing
+                    try; VulkanTextures.destroy_vulkan_texture!(vk_ctx, dummy_tex); catch; end
+                end
             end
         end
 
@@ -702,6 +739,8 @@ configuring consumer function on_next! function using multiple dispatch mechanis
 on_next!(stateObjects::Vector{StateDataFields}, data::ScrollEvent) = ReactToScroll.reactToScroll(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::ScrollZoomEvent) = ReactToScroll.reactToScrollZoom(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::BrushOrSphereScrollEvent) = ReactToScroll.reactToBrushOrSphereScroll(data, stateObjects)
+on_next!(stateObjects::Vector{StateDataFields}, data::LabelOpacityScrollEvent) = ReactToScroll.reactToLabelOpacityScroll(data, stateObjects)
+on_next!(stateObjects::Vector{StateDataFields}, data::PetWindowMaxScrollEvent) = ReactToScroll.reactToPetWindowMaxScroll(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::forDisplayObjects) = setUpMainDisplay(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::ForWordsDispStruct) = setUpWordsDisplay(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::CalcDimsStruct) = setUpCalcDimsStruct(data, stateObjects)
@@ -746,11 +785,14 @@ on_next!(stateObjects::Vector{StateDataFields}, data::AddAutoPetEvent) = reactTo
 on_next!(stateObjects::Vector{StateDataFields}, data::HeatGDTHoldEvent) = reactToHeatGDTHold(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::ToggleHeatGDTModeEvent) = reactToToggleHeatGDTMode(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::OneShotHeatGDTEvent) = reactToOneShotHeatGDT(data, stateObjects)
+on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.SwitchHeatGDTEdgeModeEvent) = reactToSwitchHeatGDTEdgeMode(data, stateObjects)
+on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.CycleHeatGDTEdgeModeEvent) = reactToCycleHeatGDTEdgeMode(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTStartEvent) = reactToHeatGDTStart(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTTickEvent) = reactToHeatGDTTick(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTStopEvent) = reactToHeatGDTStop(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTPosthocSizeEvent) = reactToHeatGDTPosthocSize(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTDilationChangeEvent) = reactToHeatGDTDilationChange(data, stateObjects)
+on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTSliderScrollEvent) = MakieEventHandlers.reactToHeatGDTSliderScroll(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.HeatGDTSmoothingChangeEvent) = reactToHeatGDTSmoothingChange(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::AIInferenceResultEvent) = reactToAIInferenceResult(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::SyncMissingEvent) = reactToSyncMissing(data, stateObjects)
@@ -1414,6 +1456,288 @@ function coordinateDisplay(
         _mouse_agg_buf = MouseStruct[]
         m2_glfw = SegmentationDisplay._m2_glfw_ref
         m2_vk = SegmentationDisplay._m2_vk_ref
+
+        function _present_vulkan_frame!(; is_paint_event::Bool=false, evt_label::String="", t_dispatch::UInt64=UInt64(0), t_after_dispatch::UInt64=UInt64(0))
+            vk_ctx = stateInstances[1].mainForDisplayObjects.vulkanCtx
+
+            if first_frame[]
+                for s in stateInstances
+                    s.isSliceChanged = true
+                end
+                first_frame[] = false
+            end
+
+            # GPU Heat-GDT initialization fallback: if not uploaded yet, try ensuring it
+            if !_vk_heat_uploaded[] && vk_ctx !== nothing && InferenceClient._heatgdt_diffusivity[] !== nothing
+                ensure_heatgdt_gpu!(vk_ctx)
+            end
+
+            # 1. Collect all dirty textures across ALL panels into ONE batch
+            empty!(_upload_batch)
+            for (panel_idx, state) in enumerate(stateInstances)
+                if state.calcDimsStruct.mainQuadVertSize <= 0 || all(iszero, state.calcDimsStruct.mainImageQuadVert)
+                    continue
+                end
+                if state.currentlyDispDat.sliceNumber == 0
+                    continue
+                end
+
+                obj = state.mainForDisplayObjects
+                if obj.vulkanPipelineState === nothing || obj.vulkanCtx === nothing
+                    continue
+                end
+
+                if state.isSliceChanged && state.currentlyDispDat !== nothing && !isempty(state.currentlyDispDat.listOfDataAndImageNames)
+                    mod_tex_name = if is_paint_event
+                        if !MakieEventHandlers._lesion_active[] && !MakieEventHandlers.lymph_node_validation_mode[]
+                            "Bone_Overlay"
+                        elseif !isempty(state.textureToModifyVec)
+                            state.textureToModifyVec[1].name
+                        elseif MakieEventHandlers.lymph_node_validation_mode[]
+                            "Anatomy"
+                        else
+                            "Mask"
+                        end
+                    else
+                        ""
+                    end
+                    for updateDat in state.currentlyDispDat.listOfDataAndImageNames
+                        if is_paint_event && updateDat.name != mod_tex_name
+                            continue
+                        end
+                        for vk_tex in obj.vulkanTextures
+                            if hasproperty(vk_tex, :name) && vk_tex.name == updateDat.name
+                                push!(_upload_batch, VulkanStaging.TextureUploadBatchItem(vk_tex, updateDat.dat))
+                                break
+                            end
+                        end
+                    end
+                    state.isSliceChanged = false
+                end
+            end
+
+            # 2. Upload all dirty textures across all panels in ONE single GPU queue submission
+            _t_before_upload = time_ns()
+            _n_uploaded = length(_upload_batch)
+            if !isempty(_upload_batch) && vk_ctx !== nothing && vk_ctx.staging_pool !== nothing
+                if MakieEventHandlers.DEBUG_VERBOSE[]
+                    for (bi, bitem) in enumerate(_upload_batch)
+                        println("  [VK-UPLOAD] item $bi: name=$(bitem.texture.name) data=$(size(bitem.data)) tex=$(bitem.texture.width)x$(bitem.texture.height) fmt=$(bitem.texture.format) eltype=$(eltype(bitem.data))"); flush(stdout)
+                    end
+                end
+                try
+                    VulkanStaging.upload_textures_batched!(vk_ctx, vk_ctx.staging_pool, _upload_batch)
+                catch e
+                    println("[CRASH-GUARD] Vulkan upload FAILED: $e"); flush(stdout)
+                    for (st_i, st_line) in enumerate(stacktrace(catch_backtrace()))
+                        st_i > 15 && break
+                        println("  [$st_i] $st_line"); flush(stdout)
+                    end
+                end
+            end
+            _t_after_upload = time_ns()
+
+            # 3. Build panel render data for Vulkan
+            empty!(_vk_main_panels)
+            empty!(_vk_m2_panels)
+            _ubo_dirty_count = 0
+            LMW = MakieEventHandlers._get_lmw()
+            is_crosshair_on = (LMW !== nothing) ? LMW.is_crosshair_visible() : false
+            ix, iy, iz = MakieEventHandlers.current_viewer_position[]
+            hovered_idx = stateInstances[1].switchIndex
+            _meas_obj = !isempty(stateInstances) ? stateInstances[1].mainForDisplayObjects : nothing
+
+            for (panel_idx, state) in enumerate(stateInstances)
+                if state.calcDimsStruct.mainQuadVertSize <= 0 || all(iszero, state.calcDimsStruct.mainImageQuadVert)
+                    continue
+                end
+                if state.currentlyDispDat.sliceNumber == 0
+                    continue
+                end
+
+                obj = state.mainForDisplayObjects
+                if obj.vulkanPipelineState === nothing
+                    continue
+                end
+
+                if obj.vulkanPipelineState.ubo_dirty
+                    _ubo_dirty_count += 1
+                end
+                VulkanPipeline.update_ubo!(obj.vulkanCtx, obj.vulkanPipelineState, obj.listOfTextSpecifications)
+                zoom = max(0.1f0, state.calcDimsStruct.zoom)
+                offsetX = state.calcDimsStruct.panY
+                offsetY = state.calcDimsStruct.panX
+
+                data_w = Float32(state.calcDimsStruct.imageTextureWidth)
+                data_h = Float32(state.calcDimsStruct.imageTextureHeight)
+                tex_w = data_w
+                tex_h = data_h
+                if !isempty(obj.vulkanTextures)
+                    tex_w = Float32(obj.vulkanTextures[1].width)
+                    tex_h = Float32(obj.vulkanTextures[1].height)
+                end
+                ratio_x = data_w / max(1.0f0, tex_w)
+                ratio_y = data_h / max(1.0f0, tex_h)
+                scale_x = ratio_x / zoom
+                scale_y = ratio_y / zoom
+                offset_corr_x = -(1.0f0 - ratio_x) / 2.0f0
+                offset_corr_y = -(1.0f0 - ratio_y) / 2.0f0
+
+                verts = state.calcDimsStruct.mainImageQuadVert
+                if length(verts) >= 32
+                    ndc_left   = min(verts[1], verts[9], verts[17], verts[25])
+                    ndc_right  = max(verts[1], verts[9], verts[17], verts[25])
+                    ndc_bottom = min(verts[2], verts[10], verts[18], verts[26])
+                    ndc_top    = max(verts[2], verts[10], verts[18], verts[26])
+                else
+                    ndc_left   = -1.0f0
+                    ndc_bottom = -1.0f0
+                    ndc_right  =  1.0f0
+                    ndc_top    =  1.0f0
+                end
+
+                push_consts = _push_consts_pool[min(panel_idx, 16)]
+                push_consts[1] = scale_x; push_consts[2] = scale_y
+                push_consts[3] = offsetX + offset_corr_x; push_consts[4] = offsetY + offset_corr_y
+                push_consts[5] = ndc_left; push_consts[6] = ndc_bottom
+                push_consts[7] = ndc_right; push_consts[8] = ndc_top
+
+                show_crosshair = 0.0f0
+                cx, cy = 0.0f0, 0.0f0
+
+                if is_crosshair_on && ix > 0 && iy > 0 && iz > 0
+                    show_crosshair = reinterpret(Float32, Int32(1))
+                    tex_w_gpu = !isempty(obj.vulkanTextures) ? Float32(obj.vulkanTextures[1].width) : Float32(state.calcDimsStruct.imageTextureWidth)
+                    tex_h_gpu = !isempty(obj.vulkanTextures) ? Float32(obj.vulkanTextures[1].height) : Float32(state.calcDimsStruct.imageTextureHeight)
+
+                    is_mri_quad = (MakieEventHandlers.mri_main_multimodal_mode[] && panel_idx in (1, 2, 3, 4)) ||
+                                  ((MakieEventHandlers.mri_compare_mode[] || MakieEventHandlers.mri_main_multimodal_mode[]) && panel_idx in (6, 7, 8, 9))
+                    vx, vy = if is_mri_quad
+                        p_dim = state.onScrollData.dimensionToScroll
+                        if p_dim == 1
+                            (iy, iz)
+                        elseif p_dim == 2
+                            (ix, iz)
+                        else
+                            (ix, iy)
+                        end
+                    else
+                        panel_idx_mapped = panel_idx > 5 ? panel_idx - 5 : panel_idx
+                        if panel_idx_mapped == 3
+                            (iy, iz)
+                        elseif panel_idx_mapped == 4
+                            (ix, iz)
+                        else
+                            (ix, iy)
+                        end
+                    end
+                    cx = (Float32(vx) - 0.5f0) / max(1.0f0, tex_w_gpu)
+                    cy = (Float32(vy) - 0.5f0) / max(1.0f0, tex_h_gpu)
+                end
+                push_consts[9] = cx; push_consts[10] = cy
+                push_consts[11] = show_crosshair; push_consts[12] = 1.0f0
+
+                w_screen = (panel_idx > 5 && m2_vk[] !== nothing) ? Float32(m2_vk[].swapchain_extent.width) : Float32(obj.vulkanCtx.width)
+                h_screen = (panel_idx > 5 && m2_vk[] !== nothing) ? Float32(m2_vk[].swapchain_extent.height) : Float32(obj.vulkanCtx.height)
+
+                vector_vertices = Float32[]
+                if _meas_obj !== nothing
+                    has_spheres = !isempty(_meas_obj.measurements) || (obj !== _meas_obj && !isempty(obj.measurements))
+                    has_lines = !isempty(_meas_obj.line_measurements) || (obj !== _meas_obj && !isempty(obj.line_measurements))
+                    if has_spheres
+                        _all_spheres = (obj !== _meas_obj && !isempty(obj.measurements)) ? vcat(_meas_obj.measurements, obj.measurements) : _meas_obj.measurements
+                        vector_vertices = Measurements.compute_measurement_vertices(_all_spheres, stateInstances, panel_idx)
+                    end
+                    if has_lines
+                        _all_lines = (obj !== _meas_obj && !isempty(obj.line_measurements)) ? vcat(_meas_obj.line_measurements, obj.line_measurements) : _meas_obj.line_measurements
+                        line_verts = Measurements.compute_line_vertices(_all_lines, stateInstances, panel_idx)
+                        if isempty(vector_vertices)
+                            vector_vertices = line_verts
+                        elseif !isempty(line_verts)
+                            append!(vector_vertices, line_verts)
+                        end
+                    end
+                end
+                if state.valueForMasToSet.is_painting_active &&
+                   !MakieEventHandlers.measurements_mode[] &&
+                   !ReactOnMouseClickAndDrag._heatgdt_mode_active[] &&
+                   ix > 0 && iy > 0 && iz > 0
+                    p_mapped_b = panel_idx > 5 ? panel_idx - 5 : panel_idx
+                    h_mapped_b = hovered_idx > 5 ? hovered_idx - 5 : hovered_idx
+                    same_orient = (hovered_idx <= 0) || (p_mapped_b == h_mapped_b) ||
+                                  (p_mapped_b in (1, 2, 5) && h_mapped_b in (1, 2, 5))
+                    if same_orient
+                        stroke_w = !isempty(state.textureToModifyVec) ? max(1, Int(state.textureToModifyVec[1].strokeWidth)) :
+                                   (!isempty(stateInstances[1].textureToModifyVec) ? max(1, Int(stateInstances[1].textureToModifyVec[1].strokeWidth)) : 1)
+                        is_ctrl = ReactOnKeyboard.is_ctrl_down_ref[]
+                        is_erase = is_ctrl || (state.valueForMasToSet.value <= 0)
+                        cur_sl = Float32(state.currentDisplayedSlice)
+                        b_center = if p_mapped_b == 3
+                            (cur_sl, Float32(iy), Float32(iz))
+                        elseif p_mapped_b == 4
+                            (Float32(ix), cur_sl, Float32(iz))
+                        else
+                            (Float32(ix), Float32(iy), cur_sl)
+                        end
+                        brush_verts = Measurements.compute_brush_circle_vertices(stateInstances, panel_idx, b_center, stroke_w; is_erase=is_erase)
+                        if isempty(vector_vertices)
+                            vector_vertices = brush_verts
+                        elseif !isempty(brush_verts)
+                            append!(vector_vertices, brush_verts)
+                        end
+                    end
+                end
+
+                vbo_for_panel = obj.vulkanVectorVBO
+                data_size = sizeof(Float32) * length(vector_vertices)
+                if data_size > 0 && obj.vulkanCtx !== nothing
+                    vbo_for_panel = VulkanRender.ensure_vector_vbo!(obj.vulkanCtx, vbo_for_panel, data_size)
+                    obj.vulkanVectorVBO = vbo_for_panel
+                end
+
+                panel = VulkanRender.PanelRenderData(
+                    obj.vulkanPipelineState,
+                    obj.vulkanVectorPipelineState,
+                    push_consts,
+                    Float32(0), Float32(0), w_screen, h_screen,
+                    vector_vertices,
+                    vbo_for_panel
+                )
+                if panel_idx > 5
+                    push!(_vk_m2_panels, panel)
+                else
+                    push!(_vk_main_panels, panel)
+                end
+            end
+
+            _t_before_render = time_ns()
+            if !isempty(_vk_main_panels) && vk_ctx !== nothing
+                if !VulkanRender.render_frame!(vk_ctx, _vk_main_panels)
+                end
+            end
+
+            if m2_vk[] !== nothing
+                try
+                    if !isempty(_vk_m2_panels) && !VulkanRender.render_frame!(vk_ctx, _vk_m2_panels, m2_vk[])
+                    end
+                catch e
+                    println(">> [DEBUG] M2 Render Error: ", e)
+                    flush(stdout)
+                end
+            end
+            _t_after_render = time_ns()
+
+            if MakieEventHandlers.PERF_LOG[] && t_dispatch > 0
+                _t_total_ms = (_t_after_render - t_dispatch) / 1e6
+                if _t_total_ms > 30.0
+                    println("[PERF-FRAME] $(evt_label): total=$(round(_t_total_ms, digits=1))ms dispatch=$(round((t_after_dispatch - t_dispatch)/1e6, digits=1))ms upload=$(round((_t_after_upload - _t_before_upload)/1e6, digits=1))ms render=$(round((_t_after_render - _t_before_render)/1e6, digits=1))ms tex=$(_n_uploaded) panels=$(length(_vk_main_panels)) ubo=$(_ubo_dirty_count)"); flush(stdout)
+                end
+            end
+            return nothing
+        end
+
+        MakieEventHandlers._present_frame_callback[] = () -> _present_vulkan_frame!()
+
         while !shouldStop[1]
             try
                 channelData = take!(mainChannel)
@@ -1428,6 +1752,17 @@ function coordinateDisplay(
                         MakieEventHandlers.load_measurements_from_h5!(MakieEventHandlers.current_tp_index[], stateInstances[1].mainForDisplayObjects)
                     catch e
                         println("  [MEAS-INIT] Load failed: $e"); flush(stdout)
+                    end
+                end
+                # Coalesce consecutive HeatGDTTickEvent ticks into one
+                if channelData isa MakieEvents.HeatGDTTickEvent
+                    while isready(mainChannel)
+                        peeked = fetch(mainChannel)
+                        if peeked isa MakieEvents.HeatGDTTickEvent
+                            channelData = take!(mainChannel)
+                        else
+                            break
+                        end
                     end
                 end                
                 # Coalesce SyncLesionEvent: skip intermediate events, keep only the latest
@@ -1474,6 +1809,7 @@ function coordinateDisplay(
             GC.gc(true)
                             MakieEventHandlers._vk_heat_ctx[] = nothing
                         end
+                        MakieEventHandlers._present_frame_callback[] = nothing
                         vk_ctx = stateInstances[1].mainForDisplayObjects.vulkanCtx
                         if vk_ctx !== nothing
                             if vk_ctx.staging_pool !== nothing
@@ -1592,7 +1928,7 @@ function coordinateDisplay(
                     end
                 end
                 _t_dispatch = time_ns()
-                on_next!(stateInstances, channelData)
+                _dispatch_ret = on_next!(stateInstances, channelData)
                 _t_after_dispatch = time_ns()
                 # Universal interaction timing: log any event taking >5ms (skip raw mouse moves to avoid spam)
                 if MakieEventHandlers.PERF_LOG[]
@@ -1607,8 +1943,8 @@ function coordinateDisplay(
                 
                 # Mark UBO dirty for events that may change uniform parameters
                 # (visibility toggles, ctrl+scroll windowing, mask contribution, etc.)
-                # Skip for mouse-only and scroll-only events (they don't change UBO)
-                if !(channelData isa MouseStruct) && !(channelData isa Vector{MouseStruct}) && !(channelData isa Int64) && !(channelData isa MakieEvents.HeatGDTTickEvent)
+                # Skip for mouse-only, scroll-only, and skipped/debounced events
+                if _dispatch_ret !== :skip_render && !(channelData isa MouseStruct) && !(channelData isa Vector{MouseStruct}) && !(channelData isa Int64) && !(channelData isa MakieEvents.HeatGDTTickEvent)
                     for s in stateInstances
                         obj = s.mainForDisplayObjects
                         if obj.vulkanPipelineState !== nothing
@@ -1617,305 +1953,16 @@ function coordinateDisplay(
                     end
                 end
                 
-                if !shouldStop[1]
-                    vk_ctx = stateInstances[1].mainForDisplayObjects.vulkanCtx
-                    
-                    if first_frame[]
-                        for s in stateInstances
-                            s.isSliceChanged = true
-                        end
-                        first_frame[] = false
-                    end
-                    
-                    # GPU Heat-GDT initialization fallback: if not uploaded yet, try ensuring it
-                    if !_vk_heat_uploaded[] && vk_ctx !== nothing && InferenceClient._heatgdt_diffusivity[] !== nothing
-                        ensure_heatgdt_gpu!(vk_ctx)
-                    end
-                    
-                    # 1. Collect all dirty textures across ALL panels into ONE batch
-                    empty!(_upload_batch)  # Reuse pre-allocated vector
-                    for (panel_idx, state) in enumerate(stateInstances)
-                        if state.calcDimsStruct.mainQuadVertSize <= 0 || all(iszero, state.calcDimsStruct.mainImageQuadVert)
-                            continue
-                        end
-                        if state.currentlyDispDat.sliceNumber == 0
-                            continue
-                        end
-                        
-                        obj = state.mainForDisplayObjects
-                        if obj.vulkanPipelineState === nothing || obj.vulkanCtx === nothing
-                            continue
-                        end
-                        
-                        # Only upload if slice has changed or initial upload is needed
-                        if state.isSliceChanged && state.currentlyDispDat !== nothing && !isempty(state.currentlyDispDat.listOfDataAndImageNames)
-                            is_paint_event = channelData isa Vector{MouseStruct}
-                            mod_tex_name = if is_paint_event
-                                if !MakieEventHandlers._lesion_active[] && !MakieEventHandlers.lymph_node_validation_mode[]
-                                    "Bone_Overlay"
-                                elseif !isempty(state.textureToModifyVec)
-                                    state.textureToModifyVec[1].name
-                                elseif MakieEventHandlers.lymph_node_validation_mode[]
-                                    "Anatomy"
-                                else
-                                    "Mask"
-                                end
-                            else
-                                ""
-                            end
-                            for updateDat in state.currentlyDispDat.listOfDataAndImageNames
-                                if is_paint_event && updateDat.name != mod_tex_name
-                                    continue
-                                end
-                                for vk_tex in obj.vulkanTextures
-                                    if hasproperty(vk_tex, :name) && vk_tex.name == updateDat.name
-                                        push!(_upload_batch, VulkanStaging.TextureUploadBatchItem(vk_tex, updateDat.dat))
-                                        break
-                                    end
-                                end
-                            end
-                            state.isSliceChanged = false
-                        end
-                    end
-                    
-                    # 2. Upload all dirty textures across all panels in ONE single GPU queue submission
-                    _t_before_upload = time_ns()
-                    _n_uploaded = length(_upload_batch)
-                    if !isempty(_upload_batch) && vk_ctx !== nothing && vk_ctx.staging_pool !== nothing
-                        # Breadcrumb log: survives SIGSEGV since flushed before unsafe ops
-                        if MakieEventHandlers.DEBUG_VERBOSE[]
-                            for (bi, bitem) in enumerate(_upload_batch)
-                                println("  [VK-UPLOAD] item $bi: name=$(bitem.texture.name) data=$(size(bitem.data)) tex=$(bitem.texture.width)x$(bitem.texture.height) fmt=$(bitem.texture.format) eltype=$(eltype(bitem.data))"); flush(stdout)
-                            end
-                        end
-                        try
-                            VulkanStaging.upload_textures_batched!(vk_ctx, vk_ctx.staging_pool, _upload_batch)
-                        catch e
-                            println("[CRASH-GUARD] Vulkan upload FAILED: $e"); flush(stdout)
-                            for (st_i, st_line) in enumerate(stacktrace(catch_backtrace()))
-                                st_i > 15 && break
-                                println("  [$st_i] $st_line"); flush(stdout)
-                            end
-                        end
-                    end
-                    _t_after_upload = time_ns()
-                    
-                    # 3. Build panel render data for Vulkan
-                    empty!(_vk_main_panels)
-                    empty!(_vk_m2_panels)
-                    _ubo_dirty_count = 0
-                    LMW = MakieEventHandlers._get_lmw()
-                    is_crosshair_on = (LMW !== nothing) ? LMW.is_crosshair_visible() : false
-                    ix, iy, iz = MakieEventHandlers.current_viewer_position[]
-                    hovered_idx = stateInstances[1].switchIndex
-                    _meas_obj = !isempty(stateInstances) ? stateInstances[1].mainForDisplayObjects : nothing
-
-                    for (panel_idx, state) in enumerate(stateInstances)
-                        if state.calcDimsStruct.mainQuadVertSize <= 0 || all(iszero, state.calcDimsStruct.mainImageQuadVert)
-                            continue
-                        end
-                        if state.currentlyDispDat.sliceNumber == 0
-                            continue
-                        end
-                        
-                        obj = state.mainForDisplayObjects
-                        if obj.vulkanPipelineState === nothing
-                            continue
-                        end
-                        
-                        # Update UBO with current texture specs (skips if not dirty)
-                        if obj.vulkanPipelineState.ubo_dirty
-                            _ubo_dirty_count += 1
-                        end
-                        VulkanPipeline.update_ubo!(obj.vulkanCtx, obj.vulkanPipelineState, obj.listOfTextSpecifications)
-                        # Build push constants for zoom/pan + NDC quad bounds
-                        zoom = max(0.1f0, state.calcDimsStruct.zoom)
-                        offsetX = state.calcDimsStruct.panY
-                        offsetY = state.calcDimsStruct.panX
-                        
-                        # Compute per-axis UV scale: combines zoom with data-to-texture ratio.
-                        # When the slice is smaller than the GPU texture (e.g., coronal 512×326
-                        # in a 512×512 texture after plane change), scale UV to only sample
-                        # the valid data region. For normal case (data matches texture), ratio=1.0.
-                        data_w = Float32(state.calcDimsStruct.imageTextureWidth)
-                        data_h = Float32(state.calcDimsStruct.imageTextureHeight)
-                        tex_w = data_w  # default: texture matches data
-                        tex_h = data_h
-                        if !isempty(obj.vulkanTextures)
-                            tex_w = Float32(obj.vulkanTextures[1].width)
-                            tex_h = Float32(obj.vulkanTextures[1].height)
-                        end
-                        ratio_x = data_w / max(1.0f0, tex_w)
-                        ratio_y = data_h / max(1.0f0, tex_h)
-                        scale_x = ratio_x / zoom
-                        scale_y = ratio_y / zoom
-                        # Shift UV origin so data maps from V=0 (top) not centered
-                        offset_corr_x = -(1.0f0 - ratio_x) / 2.0f0
-                        offset_corr_y = -(1.0f0 - ratio_y) / 2.0f0
-                        
-                        # Extract NDC quad bounds from mainImageQuadVert
-                        # Each vertex has 8 floats: X, Y, Z, R, G, B, U, V
-                        verts = state.calcDimsStruct.mainImageQuadVert
-                        if length(verts) >= 32
-                            # Direct min/max without allocating temporary Float32 arrays
-                            ndc_left   = min(verts[1], verts[9], verts[17], verts[25])
-                            ndc_right  = max(verts[1], verts[9], verts[17], verts[25])
-                            ndc_bottom = min(verts[2], verts[10], verts[18], verts[26])
-                            ndc_top    = max(verts[2], verts[10], verts[18], verts[26])
-                        else
-                            ndc_left   = -1.0f0
-                            ndc_bottom = -1.0f0
-                            ndc_right  =  1.0f0
-                            ndc_top    =  1.0f0
-                        end
-                        
-                        push_consts = _push_consts_pool[min(panel_idx, 16)]
-                        push_consts[1] = scale_x; push_consts[2] = scale_y
-                        push_consts[3] = offsetX + offset_corr_x; push_consts[4] = offsetY + offset_corr_y
-                        push_consts[5] = ndc_left; push_consts[6] = ndc_bottom
-                        push_consts[7] = ndc_right; push_consts[8] = ndc_top
-                        
-                        show_crosshair = 0.0f0
-                        cx, cy = 0.0f0, 0.0f0
-
-                        if is_crosshair_on && ix > 0 && iy > 0 && iz > 0
-                            show_crosshair = reinterpret(Float32, Int32(1))
-                            # Map world (ix, iy, iz) to panel's 2D texture UV matching getPixelColor(TexCoord0)
-                            tex_w_gpu = !isempty(obj.vulkanTextures) ? Float32(obj.vulkanTextures[1].width) : Float32(state.calcDimsStruct.imageTextureWidth)
-                            tex_h_gpu = !isempty(obj.vulkanTextures) ? Float32(obj.vulkanTextures[1].height) : Float32(state.calcDimsStruct.imageTextureHeight)
-                            
-                            is_mri_quad = (MakieEventHandlers.mri_main_multimodal_mode[] && panel_idx in (1, 2, 3, 4)) ||
-                                          ((MakieEventHandlers.mri_compare_mode[] || MakieEventHandlers.mri_main_multimodal_mode[]) && panel_idx in (6, 7, 8, 9))
-                            vx, vy = if is_mri_quad
-                                p_dim = state.onScrollData.dimensionToScroll
-                                if p_dim == 1
-                                    (iy, iz)
-                                elseif p_dim == 2
-                                    (ix, iz)
-                                else
-                                    (ix, iy)
-                                end
-                            else
-                                panel_idx_mapped = panel_idx > 5 ? panel_idx - 5 : panel_idx
-                                if panel_idx_mapped == 3  # Sagittal: texX=origY, texY=origZ
-                                    (iy, iz)
-                                elseif panel_idx_mapped == 4  # Coronal: texX=origX, texY=origZ
-                                    (ix, iz)
-                                else  # Axial (panels 1,2,5): texX=origX, texY=origY
-                                    (ix, iy)
-                                end
-                            end
-                            cx = (Float32(vx) - 0.5f0) / max(1.0f0, tex_w_gpu)
-                            cy = (Float32(vy) - 0.5f0) / max(1.0f0, tex_h_gpu)
-                        end
-                        push_consts[9] = cx; push_consts[10] = cy
-                        push_consts[11] = show_crosshair; push_consts[12] = 1.0f0
-
-                        w_screen = (panel_idx > 5 && m2_vk[] !== nothing) ? Float32(m2_vk[].swapchain_extent.width) : Float32(obj.vulkanCtx.width)
-                        h_screen = (panel_idx > 5 && m2_vk[] !== nothing) ? Float32(m2_vk[].swapchain_extent.height) : Float32(obj.vulkanCtx.height)
-                        
-                        # Use panel 1's measurements for cross-view visibility
-                        vector_vertices = Float32[]
-                        if _meas_obj !== nothing
-                            has_spheres = !isempty(_meas_obj.measurements) || (obj !== _meas_obj && !isempty(obj.measurements))
-                            has_lines = !isempty(_meas_obj.line_measurements) || (obj !== _meas_obj && !isempty(obj.line_measurements))
-                            if has_spheres
-                                _all_spheres = (obj !== _meas_obj && !isempty(obj.measurements)) ? vcat(_meas_obj.measurements, obj.measurements) : _meas_obj.measurements
-                                vector_vertices = Measurements.compute_measurement_vertices(_all_spheres, stateInstances, panel_idx)
-                            end
-                            if has_lines
-                                _all_lines = (obj !== _meas_obj && !isempty(obj.line_measurements)) ? vcat(_meas_obj.line_measurements, obj.line_measurements) : _meas_obj.line_measurements
-                                line_verts = Measurements.compute_line_vertices(_all_lines, stateInstances, panel_idx)
-                                if isempty(vector_vertices)
-                                    vector_vertices = line_verts
-                                elseif !isempty(line_verts)
-                                    append!(vector_vertices, line_verts)
-                                end
-                            end
-                        end
-                        if state.valueForMasToSet.is_painting_active &&
-                           !MakieEventHandlers.measurements_mode[] &&
-                           !ReactOnMouseClickAndDrag._heatgdt_mode_active[] &&
-                           ix > 0 && iy > 0 && iz > 0
-                            p_mapped_b = panel_idx > 5 ? panel_idx - 5 : panel_idx
-                            h_mapped_b = hovered_idx > 5 ? hovered_idx - 5 : hovered_idx
-                            same_orient = (hovered_idx <= 0) || (p_mapped_b == h_mapped_b) ||
-                                          (p_mapped_b in (1, 2, 5) && h_mapped_b in (1, 2, 5))
-                            if same_orient
-                                stroke_w = !isempty(state.textureToModifyVec) ? max(1, Int(state.textureToModifyVec[1].strokeWidth)) :
-                                           (!isempty(stateInstances[1].textureToModifyVec) ? max(1, Int(stateInstances[1].textureToModifyVec[1].strokeWidth)) : 1)
-                                is_ctrl = stateInstances[1].fieldKeyboardStruct.isCtrlPressed
-                                is_erase = is_ctrl || (state.valueForMasToSet.value <= 0)
-                                cur_sl = Float32(state.currentDisplayedSlice)
-                                b_center = if p_mapped_b == 3
-                                    (cur_sl, Float32(iy), Float32(iz))
-                                elseif p_mapped_b == 4
-                                    (Float32(ix), cur_sl, Float32(iz))
-                                else
-                                    (Float32(ix), Float32(iy), cur_sl)
-                                end
-                                brush_verts = Measurements.compute_brush_circle_vertices(stateInstances, panel_idx, b_center, stroke_w; is_erase=is_erase)
-                                if isempty(vector_vertices)
-                                    vector_vertices = brush_verts
-                                elseif !isempty(brush_verts)
-                                    append!(vector_vertices, brush_verts)
-                                end
-                            end
-                        end
-                        
-                        # Ensure VBO is large enough for this frame's vector data
-                        vbo_for_panel = obj.vulkanVectorVBO
-                        data_size = sizeof(Float32) * length(vector_vertices)
-                        if data_size > 0 && obj.vulkanCtx !== nothing
-                            vbo_for_panel = VulkanRender.ensure_vector_vbo!(obj.vulkanCtx, vbo_for_panel, data_size)
-                            obj.vulkanVectorVBO = vbo_for_panel
-                        end
-                        
-                        panel = VulkanRender.PanelRenderData(
-                            obj.vulkanPipelineState,
-                            obj.vulkanVectorPipelineState,
-                            push_consts,
-                            Float32(0), Float32(0), w_screen, h_screen,
-                            vector_vertices,
-                            vbo_for_panel
-                        )
-                        if panel_idx > 5
-                            push!(_vk_m2_panels, panel)
-                        else
-                            push!(_vk_main_panels, panel)
-                        end
-                    end
-                    
-                    _t_before_render = time_ns()
-                    if !isempty(_vk_main_panels) && vk_ctx !== nothing
-                        if !VulkanRender.render_frame!(vk_ctx, _vk_main_panels)
-                            # Swapchain out of date — it will be recreated by the next ResizeWindowEvent
-                            # from the main thread.
-                        end
-                    end
-                    
-                    if m2_vk[] !== nothing
-                        try
-                            if !isempty(_vk_m2_panels) && !VulkanRender.render_frame!(vk_ctx, _vk_m2_panels, m2_vk[])
-                                # Swapchain out of date — it will be recreated by the next ResizeWindowEvent
-                            end
-                        catch e
-                            println(">> [DEBUG] M2 Render Error: ", e)
-                            flush(stdout)
-                        end
-                    end
-                    _t_after_render = time_ns()
-                    
-                    # Structured performance log — always print slow frames (>30ms)
-                    if MakieEventHandlers.PERF_LOG[]
-                        _t_total_ms = (_t_after_render - _t_dispatch) / 1e6
-                        if _t_total_ms > 30.0
-                            _evt_name2 = string(typeof(channelData))
-                            _dot2 = findlast('.', _evt_name2)
-                            if _dot2 !== nothing; _evt_name2 = _evt_name2[_dot2+1:end]; end
-                            println("[PERF-FRAME] $(_evt_name2): total=$(round(_t_total_ms, digits=1))ms dispatch=$(round((_t_after_dispatch - _t_dispatch)/1e6, digits=1))ms upload=$(round((_t_after_upload - _t_before_upload)/1e6, digits=1))ms render=$(round((_t_after_render - _t_before_render)/1e6, digits=1))ms tex=$(_n_uploaded) panels=$(length(_vk_main_panels)) ubo=$(_ubo_dirty_count)"); flush(stdout)
-                        end
-                    end
+                if !shouldStop[1] && _dispatch_ret !== :skip_render
+                    _evt_lbl = string(typeof(channelData))
+                    _dot_lbl = findlast('.', _evt_lbl)
+                    if _dot_lbl !== nothing; _evt_lbl = _evt_lbl[_dot_lbl+1:end]; end
+                    _present_vulkan_frame!(
+                        is_paint_event=(channelData isa Vector{MouseStruct}),
+                        evt_label=_evt_lbl,
+                        t_dispatch=_t_dispatch,
+                        t_after_dispatch=_t_after_dispatch
+                    )
                 end
                 
                 # Prevent event processing from starving the main thread's render loop

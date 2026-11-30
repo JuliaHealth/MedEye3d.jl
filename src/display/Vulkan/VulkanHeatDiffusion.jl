@@ -23,8 +23,23 @@ export HeatDiffusionState, init_heat_diffusion!, destroy_heat_diffusion!
 export upload_diffusivity!, run_heat_diffusion!, read_mask_to_cpu
 export seed_only!, run_incremental_steps!, compute_frontier_edge_scale, compute_local_relative_edge_params, compute_directional_relative_edge_params
 export apply_gaussian_smoothing!, redilate_current_mask!, detect_strong_pet_lesion_edges, smooth_diffusivity_local_box
+export read_heat_box_to_cpu, read_mask_box_from_staging
+export backup_heat_state_gpu!, restore_heat_state_gpu!, upload_heat_box_to_gpu!
+export SliceRenderTarget, upload_mask_box_to_gpu!, render_slices_to_textures!
+export stamp_seed_without_clear!, seed_and_step_and_render!, step_and_render!
 
 # ─── Push Constants ──────────────────────────────────────────────────────
+
+struct ClearBoxPC
+    box_min_x::Int32
+    box_min_y::Int32
+    box_min_z::Int32
+    box_min_w::Int32
+    box_max_x::Int32
+    box_max_y::Int32
+    box_max_z::Int32
+    clear_masks::Int32
+end
 
 struct SeedInitPC
     seed_x::Int32
@@ -134,6 +149,7 @@ mutable struct HeatDiffusionState
     img_u_pong::Image               # Heat field buffer B
     img_mask_raw::Image             # Un-dilated binary mask output from extract_mask
     img_mask::Image                 # Output binary mask (after optional 0..3 vox dilation)
+    img_u_undo::Union{Nothing, Image} # Persistent intermediate GPU heat snapshot for fast Ctrl+Z undo
     
     # Image views
     view_diffusivity::ImageView
@@ -142,6 +158,7 @@ mutable struct HeatDiffusionState
     view_u_pong::ImageView
     view_mask_raw::ImageView
     view_mask::ImageView
+    view_u_undo::Union{Nothing, ImageView}
     
     # Device memory allocations
     mem_diffusivity::DeviceMemory
@@ -150,8 +167,10 @@ mutable struct HeatDiffusionState
     mem_u_pong::DeviceMemory
     mem_mask_raw::DeviceMemory
     mem_mask::DeviceMemory
+    mem_u_undo::Union{Nothing, DeviceMemory}
     
     # Compute pipelines
+    pipeline_clear_box::Pipeline
     pipeline_seed_init::Pipeline
     pipeline_diffuse_step::Pipeline
     pipeline_extract_mask::Pipeline
@@ -161,6 +180,7 @@ mutable struct HeatDiffusionState
     pipeline_slice::Pipeline
     
     # Pipeline layouts
+    layout_clear_box::PipelineLayout
     layout_seed_init::PipelineLayout
     layout_diffuse_step::PipelineLayout
     layout_extract_mask::PipelineLayout
@@ -170,6 +190,7 @@ mutable struct HeatDiffusionState
     layout_slice::PipelineLayout
     
     # Descriptor set layouts
+    dsl_clear_box::DescriptorSetLayout
     dsl_seed_init::DescriptorSetLayout
     dsl_diffuse_step::DescriptorSetLayout
     dsl_extract_mask::DescriptorSetLayout
@@ -180,6 +201,7 @@ mutable struct HeatDiffusionState
     
     # Descriptor pool and sets
     descriptor_pool::DescriptorPool
+    ds_clear_box::DescriptorSet           # clear_box: ping, pong, mask_raw, mask
     ds_seed_ping::DescriptorSet          # seed_init writing to ping
     ds_seed_pong::DescriptorSet          # seed_init writing to pong
     ds_diffuse_ping_to_pong::DescriptorSet  # diffuse: read ping, write pong
@@ -193,6 +215,8 @@ mutable struct HeatDiffusionState
     ds_compute_diffusivity::DescriptorSet   # edge→diffusivity conversion
     ds_slice_ping::DescriptorSet            # slice from ping
     ds_slice_pong::DescriptorSet            # slice from pong
+    ds_slice_mask::DescriptorSet            # slice from img_mask
+    ds_slice_pool::Vector{DescriptorSet}    # batched slice pool (up to 16 panels/submit)
     
     # Compute command pool and buffer
     compute_cmd_pool::CommandPool
@@ -202,6 +226,10 @@ mutable struct HeatDiffusionState
     # State tracking
     is_initialized::Bool
     diffusivity_uploaded::Bool
+    layouts_initialized::Bool      # True once working 3D images are in IMAGE_LAYOUT_GENERAL
+    has_dirty_box::Bool            # Tracks smallest bounding box needing clear on next seed
+    dirty_box_min::NTuple{3, Int}
+    dirty_box_max::NTuple{3, Int}
     current_buffer_is_ping::Bool   # true = latest data in ping buffer, false = pong
     accumulated_steps::Int         # total diffusion steps since last seed
     
@@ -223,6 +251,22 @@ mutable struct HeatDiffusionState
     current_edge_params::NTuple{12, Float32}
     current_dilation_radius::Int
     current_smoothing_sigma::Float32
+
+    # Fast GPU intermediate backup state (for Ctrl+Z undo)
+    undo_img_layout_ready::Bool
+    has_gpu_undo_snapshot::Bool
+    undo_accumulated_steps::Int
+    undo_seed_x::Int
+    undo_seed_y::Int
+    undo_seed_z::Int
+    undo_seed_radius::Int
+    undo_box_min::NTuple{3, Int}
+    undo_box_max::NTuple{3, Int}
+    undo_spacing::NTuple{3, Float64}
+    undo_s_boost::Float32
+    undo_edge_params::NTuple{12, Float32}
+    undo_dilation_radius::Int
+    undo_smoothing_sigma::Float32
     
     # Dummy sampler for DescriptorImageInfo
     dummy_sampler::Sampler
@@ -232,16 +276,39 @@ mutable struct HeatDiffusionState
         state = new()
         state.is_initialized = false
         state.diffusivity_uploaded = false
+        state.layouts_initialized = false
+        state.has_dirty_box = false
+        state.dirty_box_min = (1, 1, 1)
+        state.dirty_box_max = (1, 1, 1)
         state.current_buffer_is_ping = true
         state.accumulated_steps = 0
         state.width = 0
         state.height = 0
         state.depth = 0
+
+        state.img_u_undo = nothing
+        state.view_u_undo = nothing
+        state.mem_u_undo = nothing
+        state.undo_img_layout_ready = false
+        state.has_gpu_undo_snapshot = false
+        state.undo_accumulated_steps = 0
+        state.undo_seed_x = 0
+        state.undo_seed_y = 0
+        state.undo_seed_z = 0
+        state.undo_seed_radius = 0
+        state.undo_box_min = (1, 1, 1)
+        state.undo_box_max = (1, 1, 1)
+        state.undo_spacing = (1.0, 1.0, 1.0)
+        state.undo_s_boost = 1.0f0
+        state.undo_edge_params = (0.20f0, 0.20f0, 0.20f0, 0.20f0, 0.20f0, 0.20f0, 0.05f0, 0.85f0, 12.0f0, 1.0f0, 0.0f0, 0.0f0)
+        state.undo_dilation_radius = 0
+        state.undo_smoothing_sigma = 0.0f0
         
         state.staging_box_buf = nothing
         state.staging_box_mem = nothing
         state.staging_box_ptr = C_NULL
         state.staging_box_capacity = 0
+        state.ds_slice_pool = DescriptorSet[]
         
         state.seed_x = 0
         state.seed_y = 0
@@ -1314,8 +1381,18 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     state.img_u_pong, state.mem_u_pong, state.view_u_pong = create_storage_image_3d(dev, pdev, w, h, d)
     state.img_mask_raw, state.mem_mask_raw, state.view_mask_raw = create_storage_image_3d(dev, pdev, w, h, d)
     state.img_mask, state.mem_mask, state.view_mask = create_storage_image_3d(dev, pdev, w, h, d)
+    try
+        state.img_u_undo, state.mem_u_undo, state.view_u_undo = create_storage_image_3d(dev, pdev, w, h, d)
+        @info "[HeatDiffusion] Allocated GPU intermediate undo buffer img_u_undo ($(w)×$(h)×$(d))."
+    catch e_undo
+        @warn "[HeatDiffusion] Could not allocate GPU img_u_undo (falling back to host-staged box undo): $e_undo"
+        state.img_u_undo = nothing
+        state.mem_u_undo = nothing
+        state.view_u_undo = nothing
+    end
     
     # 2. Load shader modules
+    mod_clear_box = load_shader_module(dev, "clear_box.spv")
     mod_seed = load_shader_module(dev, "seed_init.spv")
     mod_diffuse = load_shader_module(dev, "diffuse_step.spv")
     mod_extract = load_shader_module(dev, "extract_mask.spv")
@@ -1325,6 +1402,15 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     mod_slice = load_shader_module(dev, "slice_heat_to_texture.spv")
     
     # 3. Create descriptor set layouts
+    # clear_box: 4 storage images (ping, pong, mask_raw, mask)
+    bindings_clear_box = [
+        DescriptorSetLayoutBinding(0, DESCRIPTOR_TYPE_STORAGE_IMAGE, SHADER_STAGE_COMPUTE_BIT; descriptor_count=1),
+        DescriptorSetLayoutBinding(1, DESCRIPTOR_TYPE_STORAGE_IMAGE, SHADER_STAGE_COMPUTE_BIT; descriptor_count=1),
+        DescriptorSetLayoutBinding(2, DESCRIPTOR_TYPE_STORAGE_IMAGE, SHADER_STAGE_COMPUTE_BIT; descriptor_count=1),
+        DescriptorSetLayoutBinding(3, DESCRIPTOR_TYPE_STORAGE_IMAGE, SHADER_STAGE_COMPUTE_BIT; descriptor_count=1)
+    ]
+    state.dsl_clear_box = unwrap(create_descriptor_set_layout(dev, DescriptorSetLayoutCreateInfo(bindings_clear_box)))
+
     # seed_init: 1 storage image (writeonly)
     bindings_seed = [DescriptorSetLayoutBinding(0, DESCRIPTOR_TYPE_STORAGE_IMAGE, SHADER_STAGE_COMPUTE_BIT; descriptor_count=1)]
     state.dsl_seed_init = unwrap(create_descriptor_set_layout(dev, DescriptorSetLayoutCreateInfo(bindings_seed)))
@@ -1357,6 +1443,10 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     state.dsl_slice = unwrap(create_descriptor_set_layout(dev, DescriptorSetLayoutCreateInfo(bindings_extract)))
     
     # 4. Create pipeline layouts with push constants
+    # clear_box: push 2x ivec4 (32 bytes)
+    pc_clear_box = [PushConstantRange(SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ClearBoxPC))]
+    state.layout_clear_box = unwrap(create_pipeline_layout(dev, PipelineLayoutCreateInfo([state.dsl_clear_box], pc_clear_box)))
+
     # seed_init: push 2x ivec4 + vec4 (48 bytes)
     pc_seed = [PushConstantRange(SHADER_STAGE_COMPUTE_BIT, 0, 48)]
     state.layout_seed_init = unwrap(create_pipeline_layout(dev, PipelineLayoutCreateInfo([state.dsl_seed_init], pc_seed)))
@@ -1381,11 +1471,14 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     pc_diff = [PushConstantRange(SHADER_STAGE_COMPUTE_BIT, 0, 8)]
     state.layout_diffusivity = unwrap(create_pipeline_layout(dev, PipelineLayoutCreateInfo([state.dsl_diffusivity], pc_diff)))
     
-    # slice: push float theta + int slice_dim + int slice_idx + uint active_id + int dilation_radius (20 bytes)
-    pc_slice = [PushConstantRange(SHADER_STAGE_COMPUTE_BIT, 0, 20)]
+    # slice: push float theta + int slice_dim + int slice_idx + uint active_id + int dilation_radius + int use_box + 2 pad + 2 ivec4 (64 bytes)
+    pc_slice = [PushConstantRange(SHADER_STAGE_COMPUTE_BIT, 0, 64)]
     state.layout_slice = unwrap(create_pipeline_layout(dev, PipelineLayoutCreateInfo([state.dsl_slice], pc_slice)))
     
     # 5. Create compute pipelines
+    stage_clear_box = PipelineShaderStageCreateInfo(SHADER_STAGE_COMPUTE_BIT, mod_clear_box, "main")
+    state.pipeline_clear_box = unwrap(create_compute_pipelines(dev, [ComputePipelineCreateInfo(stage_clear_box, state.layout_clear_box, -1)]))[1][1]
+
     stage_seed = PipelineShaderStageCreateInfo(SHADER_STAGE_COMPUTE_BIT, mod_seed, "main")
     state.pipeline_seed_init = unwrap(create_compute_pipelines(dev, [ComputePipelineCreateInfo(stage_seed, state.layout_seed_init, -1)]))[1][1]
     
@@ -1418,9 +1511,9 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     
     # 7. Create descriptor pool and allocate descriptor sets
     pool_sizes = [
-        DescriptorPoolSize(DESCRIPTOR_TYPE_STORAGE_IMAGE, 64)  # plenty for all sets
+        DescriptorPoolSize(DESCRIPTOR_TYPE_STORAGE_IMAGE, 160)  # plenty for all sets + batched slice pool
     ]
-    state.descriptor_pool = unwrap(create_descriptor_pool(dev, DescriptorPoolCreateInfo(32, pool_sizes)))
+    state.descriptor_pool = unwrap(create_descriptor_pool(dev, DescriptorPoolCreateInfo(64, pool_sizes)))
     
     # Create dummy sampler for DescriptorImageInfo
     sampler_info = SamplerCreateInfo(
@@ -1430,8 +1523,8 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     )
     state.dummy_sampler = unwrap(create_sampler(dev, sampler_info))
     
-    # Allocate all descriptor sets
-    alloc_ds = DescriptorSetAllocateInfo(state.descriptor_pool, [
+    # Allocate all descriptor sets (15 named + 16 pooled slice sets)
+    alloc_layouts = DescriptorSetLayout[
         state.dsl_seed_init,       # ds_seed_ping
         state.dsl_seed_init,       # ds_seed_pong
         state.dsl_diffuse_step,    # ds_diffuse_ping_to_pong
@@ -1444,8 +1537,14 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
         state.dsl_dilate_mask,     # ds_dilate_mask
         state.dsl_gaussian_smooth, # ds_gauss_x
         state.dsl_gaussian_smooth, # ds_gauss_y
-        state.dsl_gaussian_smooth  # ds_gauss_z
-    ])
+        state.dsl_gaussian_smooth, # ds_gauss_z
+        state.dsl_slice,           # ds_slice_mask
+        state.dsl_clear_box,       # ds_clear_box
+    ]
+    for _ in 1:16
+        push!(alloc_layouts, state.dsl_slice)
+    end
+    alloc_ds = DescriptorSetAllocateInfo(state.descriptor_pool, alloc_layouts)
     sets = unwrap(Vulkan.allocate_descriptor_sets(dev, alloc_ds))
     state.ds_seed_ping = sets[1]
     state.ds_seed_pong = sets[2]
@@ -1460,6 +1559,9 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     state.ds_gauss_x = sets[11]
     state.ds_gauss_y = sets[12]
     state.ds_gauss_z = sets[13]
+    state.ds_slice_mask = sets[14]
+    state.ds_clear_box = sets[15]
+    state.ds_slice_pool = sets[16:31]
     
     # 8. Write descriptor sets
     _write_descriptors!(state, dev)
@@ -1473,9 +1575,9 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     
     state.compute_fence = unwrap(create_fence(dev, FenceCreateInfo()))
     
-    # Allocate 16 MB persistent staging box buffer
+    # Allocate 16 MB persistent staging box buffer (bidirectional GPU<->CPU for readback & fast undo restore)
     box_buf_size = 16 * 1024 * 1024
-    buf_info = BufferCreateInfo(box_buf_size, BUFFER_USAGE_TRANSFER_DST_BIT, SHARING_MODE_EXCLUSIVE, UInt32[])
+    buf_info = BufferCreateInfo(box_buf_size, BUFFER_USAGE_TRANSFER_DST_BIT | BUFFER_USAGE_TRANSFER_SRC_BIT, SHARING_MODE_EXCLUSIVE, UInt32[])
     state.staging_box_buf = unwrap(create_buffer(dev, buf_info))
     
     mem_reqs = get_buffer_memory_requirements(dev, state.staging_box_buf)
@@ -1515,8 +1617,55 @@ function init_heat_diffusion!(state::HeatDiffusionState, ctx, w::Int, h::Int, d:
     state.staging_box_capacity = box_buf_size
 
     state.is_initialized = true
+    _init_working_image_layouts!(state, ctx)
     @info "[HeatDiffusion] Initialization complete (allocated 16 MB persistent staging buffer)."
     return state
+end
+
+function _init_working_image_layouts!(state::HeatDiffusionState, ctx)
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    subres = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    barriers = ImageMemoryBarrier[
+        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_u_ping, subres),
+        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_u_pong, subres),
+        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_mask_raw, subres),
+        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_mask, subres)
+    ]
+    if state.img_u_undo !== nothing
+        push!(barriers, ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_TRANSFER_WRITE_BIT | ACCESS_TRANSFER_READ_BIT,
+            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_u_undo, subres))
+    end
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], barriers;
+                         src_stage_mask=PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+
+    clear_color = ClearColorValue((0.0f0, 0.0f0, 0.0f0, 0.0f0))
+    cmd_clear_color_image(cmd, state.img_u_ping, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
+    cmd_clear_color_image(cmd, state.img_u_pong, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
+    cmd_clear_color_image(cmd, state.img_mask_raw, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
+    cmd_clear_color_image(cmd, state.img_mask, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
+
+    cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT)],
+                         BufferMemoryBarrier[], ImageMemoryBarrier[];
+                         src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+    state.layouts_initialized = true
+    state.has_dirty_box = false
+    if state.img_u_undo !== nothing
+        state.undo_img_layout_ready = true
+    end
 end
 
 function _write_descriptors!(state::HeatDiffusionState, dev::Device)
@@ -1524,6 +1673,12 @@ function _write_descriptors!(state::HeatDiffusionState, dev::Device)
     di(view) = DescriptorImageInfo(state.dummy_sampler, view, IMAGE_LAYOUT_GENERAL)
     
     writes = WriteDescriptorSet[]
+
+    # clear_box → ping, pong, mask_raw, mask
+    push!(writes, WriteDescriptorSet(state.ds_clear_box, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_u_ping)], [], []))
+    push!(writes, WriteDescriptorSet(state.ds_clear_box, 1, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_u_pong)], [], []))
+    push!(writes, WriteDescriptorSet(state.ds_clear_box, 2, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_mask_raw)], [], []))
+    push!(writes, WriteDescriptorSet(state.ds_clear_box, 3, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_mask)], [], []))
     
     # seed_init → ping
     push!(writes, WriteDescriptorSet(state.ds_seed_ping, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_u_ping)], [], []))
@@ -1569,9 +1724,10 @@ function _write_descriptors!(state::HeatDiffusionState, dev::Device)
     push!(writes, WriteDescriptorSet(state.ds_compute_diffusivity, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_u_ping)], [], []))  # reuse ping for edge input
     push!(writes, WriteDescriptorSet(state.ds_compute_diffusivity, 1, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_diffusivity)], [], []))
     
-    # slice to texture: u_ping/u_pong → tex_out
+    # slice to texture: u_ping/u_pong/img_mask → tex_out
     push!(writes, WriteDescriptorSet(state.ds_slice_ping, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_u_ping)], [], []))
     push!(writes, WriteDescriptorSet(state.ds_slice_pong, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_u_pong)], [], []))
+    push!(writes, WriteDescriptorSet(state.ds_slice_mask, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE, [di(state.view_mask)], [], []))
     # Note: binding 1 (tex_out) is written dynamically per-tick since the texture view changes
     
     update_descriptor_sets(dev, writes, [])
@@ -1756,15 +1912,15 @@ function apply_gaussian_smoothing!(state::HeatDiffusionState, ctx, sigma::Real)
     else
         # 3-pass separable 3D Gaussian smoothing on GPU (X -> Y -> Z)
         barriers_init = [
-            ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
-                IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0,
+            ImageMemoryBarrier(C_NULL, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
+                IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_GENERAL, 0, 0,
                 state.img_u_ping, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)),
-            ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
-                IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0,
+            ImageMemoryBarrier(C_NULL, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
+                IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_GENERAL, 0, 0,
                 state.img_u_pong, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1))
         ]
         cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], barriers_init;
-                             src_stage_mask=PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
 
         r = clamp(ceil(Int, 3.0 * Float64(sigma_f)), 1, 9)
@@ -1785,6 +1941,19 @@ function apply_gaussian_smoothing!(state::HeatDiffusionState, ctx, sigma::Real)
                                  src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
         end
+        # Keep ping/pong zeroed so subsequent clicks clear only a small dirty box
+        subres_gs = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
+        clear_gs = ClearColorValue((0.0f0, 0.0f0, 0.0f0, 0.0f0))
+        cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_WRITE_BIT)],
+                             BufferMemoryBarrier[], ImageMemoryBarrier[];
+                             src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+        cmd_clear_color_image(cmd, state.img_u_ping, IMAGE_LAYOUT_GENERAL, clear_gs, [subres_gs])
+        cmd_clear_color_image(cmd, state.img_u_pong, IMAGE_LAYOUT_GENERAL, clear_gs, [subres_gs])
+        cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT)],
+                             BufferMemoryBarrier[], ImageMemoryBarrier[];
+                             src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT,
+                             dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
     end
 
     unwrap(end_command_buffer(cmd))
@@ -1794,6 +1963,9 @@ function apply_gaussian_smoothing!(state::HeatDiffusionState, ctx, sigma::Real)
     unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
     state.current_buffer_is_ping = true
     state.accumulated_steps = 0
+    if sigma_f > 0.01f0
+        state.has_dirty_box = false
+    end
 end
 
 # ─── Run heat diffusion ─────────────────────────────────────────────────
@@ -2057,144 +2229,41 @@ function read_mask_to_cpu(state::HeatDiffusionState, ctx)::Array{Float32, 3}
     return result
 end
 
-# ─── Incremental (interactive) diffusion ─────────────────────────────────
+# ─── Incremental (interactive) & Zero-Copy Fused Pipelines ───────────────
 
-"""
-    seed_only!(state, ctx, seed_x, seed_y, seed_z; seed_radius=3, spacing=state.spacing, s_boost=1.0f0)
-
-Initialize the heat field with a single seed point at (seed_x, seed_y, seed_z)
-without running any diffusion steps. Call `run_incremental_steps!` afterwards
-to add diffusion steps incrementally (e.g., per-frame during a mouse hold).
-"""
-function seed_only!(state::HeatDiffusionState, ctx, seed_x::Int, seed_y::Int, seed_z::Int;
-                     seed_radius::Int=3, spacing::NTuple{3, Real}=state.spacing, s_boost::Float32=1.0f0,
-                     edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params)
-    @assert state.is_initialized "Heat diffusion not initialized"
-    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
-    
-    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
-    state.current_s_boost = s_boost
-    state.current_edge_params = _normalize_edge_params(edge_params)
-    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
-    
-    dev = ctx.device
-    w, h, d = state.width, state.height, state.depth
-    gx, gy, gz = cld(w, 8), cld(h, 8), cld(d, 8)
-    
-    cmd = state.compute_cmd_buffer
-    unwrap(reset_command_buffer(cmd))
-    begin_info = CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-    unwrap(begin_command_buffer(cmd, begin_info))
-    
-    # Transition ping, pong, mask_raw, mask images to GENERAL layout
-    barriers_init = [
-        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_SHADER_WRITE_BIT,
-            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0,
-            state.img_u_ping, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)),
-        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_SHADER_WRITE_BIT,
-            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0,
-            state.img_u_pong, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)),
-        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_SHADER_WRITE_BIT,
-            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0,
-            state.img_mask_raw, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)),
-        ImageMemoryBarrier(C_NULL, ACCESS_NONE, ACCESS_SHADER_WRITE_BIT,
-            IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_GENERAL, 0, 0,
-            state.img_mask, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1))
-    ]
-    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], barriers_init;
-                         src_stage_mask=PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
-    
-    # Clear ping, pong, mask_raw, and mask buffers to 0.0 (fast fixed-function clear)
-    clear_color = ClearColorValue((0.0f0, 0.0f0, 0.0f0, 0.0f0))
-    subres = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
-    cmd_clear_color_image(cmd, state.img_u_ping, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
-    cmd_clear_color_image(cmd, state.img_u_pong, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
-    cmd_clear_color_image(cmd, state.img_mask_raw, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
-    cmd_clear_color_image(cmd, state.img_mask, IMAGE_LAYOUT_GENERAL, clear_color, [subres])
-    
-    # Barrier after clear
-    clear_barrier = MemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_SHADER_WRITE_BIT)
-    cmd_pipeline_barrier(cmd, [clear_barrier], BufferMemoryBarrier[], ImageMemoryBarrier[];
-                         src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT,
-                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
-    
-    # Seed init into ping buffer
-    cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_seed_init)
-    cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_seed_init, 0, [state.ds_seed_ping], [])
-    
-    # Calculate small bounding box around seed
-    r = seed_radius
-    xmin = max(1, seed_x - r)
-    xmax = min(w, seed_x + r)
-    ymin = max(1, seed_y - r)
-    ymax = min(h, seed_y + r)
-    zmin = max(1, seed_z - r)
-    zmax = min(d, seed_z + r)
-    
-    bw = xmax - xmin + 1
-    bh = ymax - ymin + 1
-    bd = zmax - zmin + 1
-    
-    pc_seed = SeedInitPC(
-        Int32(seed_x - 1), Int32(seed_y - 1), Int32(seed_z - 1), Int32(seed_radius),
-        Int32(xmin - 1), Int32(ymin - 1), Int32(zmin - 1), Int32(0),
-        inv_dx2, inv_dy2, inv_dz2, 0.0f0
-    )
-    ref_seed = Ref(pc_seed)
-    GC.@preserve ref_seed begin
-        cmd_push_constants(cmd, state.layout_seed_init, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_seed), Base.unsafe_convert(Ptr{Cvoid}, ref_seed))
-    end
-    cmd_dispatch(cmd, cld(bw, 8), cld(bh, 8), cld(bd, 8))
-    
-    barrier_compute = MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT)
-    cmd_pipeline_barrier(cmd, [barrier_compute], BufferMemoryBarrier[], ImageMemoryBarrier[];
-                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         dst_stage_mask=PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
-    
-    unwrap(end_command_buffer(cmd))
-    submit_info = SubmitInfo([], [], [cmd], [])
-    unwrap(reset_fences(dev, [state.compute_fence]))
-    unwrap(queue_submit(ctx.graphics_queue, [submit_info]; fence=state.compute_fence))
-    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
-    
-    state.current_buffer_is_ping = true
-    state.accumulated_steps = 0
-    state.seed_x = seed_x
-    state.seed_y = seed_y
-    state.seed_z = seed_z
-    state.seed_radius = seed_radius
-    @debug "[HeatDiffusion] Seeded at ($seed_x, $seed_y, $seed_z)"
+@inline function _ensure_layouts_ready!(state::HeatDiffusionState, ctx)
+    !state.layouts_initialized && _init_working_image_layouts!(state, ctx)
 end
 
-"""
-    run_incremental_steps!(state, ctx, n_steps; dt=0.16f0, theta=0.001f0, tau=0.0001f0, copy_box_to_cpu=false, spacing=state.spacing)
+@inline function _expand_dirty_box!(state::HeatDiffusionState, bmin::NTuple{3, Int}, bmax::NTuple{3, Int})
+    if !state.has_dirty_box
+        state.dirty_box_min = bmin
+        state.dirty_box_max = bmax
+        state.has_dirty_box = true
+    else
+        state.dirty_box_min = (
+            min(state.dirty_box_min[1], bmin[1]),
+            min(state.dirty_box_min[2], bmin[2]),
+            min(state.dirty_box_min[3], bmin[3])
+        )
+        state.dirty_box_max = (
+            max(state.dirty_box_max[1], bmax[1]),
+            max(state.dirty_box_max[2], bmax[2]),
+            max(state.dirty_box_max[3], bmax[3])
+        )
+    end
+end
 
-Runs `n_steps` additional diffusion steps on the GPU without re-seeding,
-continuing from whichever ping/pong buffer currently holds the latest data.
-After the diffusion steps, automatically runs the extract_mask shader so
-`read_mask_to_cpu` can be called immediately.
-"""
-function run_incremental_steps!(state::HeatDiffusionState, ctx, n_steps::Int;
-                                 dt::Float32=0.16f0, theta::Float32=0.001f0, tau::Float32=0.0001f0, copy_box_to_cpu::Bool=false,
-                                 spacing::NTuple{3, Real}=state.spacing, s_boost::Float32=state.current_s_boost,
-                                 edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params,
-                                 dilation_radius::Int=state.current_dilation_radius)
-    @assert state.is_initialized "Heat diffusion not initialized"
-    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
-    n_steps <= 0 && !copy_box_to_cpu && return
-    
-    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
-    state.current_s_boost = s_boost
-    state.current_edge_params = _normalize_edge_params(edge_params)
-    state.current_dilation_radius = clamp(dilation_radius, 0, 3)
-    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
-    
-    dev = ctx.device
+@inline function _compute_seed_box(state::HeatDiffusionState, sx::Int, sy::Int, sz::Int, seed_radius::Int)
+    r = max(1, seed_radius)
     w, h, d = state.width, state.height, state.depth
-    
-    total_steps = state.accumulated_steps + n_steps
-    # Expand bounding box based on actual heat diffusion distance (approx 3 std devs) + 3 vox dilation margin
+    bmin = (max(1, sx - r), max(1, sy - r), max(1, sz - r))
+    bmax = (min(w, sx + r), min(h, sy + r), min(d, sz + r))
+    return bmin, bmax
+end
+
+function _compute_diffusion_box(state::HeatDiffusionState, total_steps::Int; union_current::Bool=false)
+    w, h, d = state.width, state.height, state.depth
     R = state.seed_radius + round(Int, 2.0 * sqrt(max(0, total_steps))) + 9
     xmin = max(1, state.seed_x - R)
     xmax = min(w, state.seed_x + R)
@@ -2202,78 +2271,140 @@ function run_incremental_steps!(state::HeatDiffusionState, ctx, n_steps::Int;
     ymax = min(h, state.seed_y + R)
     zmin = max(1, state.seed_z - R)
     zmax = min(d, state.seed_z + R)
-    
-    # Cap bounding box to fit in 16MB buffer if needed
+
+    if union_current && state.current_box_min[1] <= state.current_box_max[1]
+        xmin = min(xmin, state.current_box_min[1])
+        ymin = min(ymin, state.current_box_min[2])
+        zmin = min(zmin, state.current_box_min[3])
+        xmax = max(xmax, state.current_box_max[1])
+        ymax = max(ymax, state.current_box_max[2])
+        zmax = max(zmax, state.current_box_max[3])
+    end
+
     bw = xmax - xmin + 1
     bh = ymax - ymin + 1
     bd = zmax - zmin + 1
     if (bw * bh * bd * 4) > state.staging_box_capacity
-        bw = bh = bd = round(Int, cbrt(state.staging_box_capacity / 4)) - 1
+        side = round(Int, cbrt(state.staging_box_capacity / 4)) - 1
+        bw = min(bw, side); bh = min(bh, side); bd = min(bd, side)
         xmax = min(w, xmin + bw - 1)
         ymax = min(h, ymin + bh - 1)
         zmax = min(d, zmin + bd - 1)
-        bw = xmax - xmin + 1
-        bh = ymax - ymin + 1
-        bd = zmax - zmin + 1
     end
-    
-    state.current_box_min = (xmin, ymin, zmin)
-    state.current_box_max = (xmax, ymax, zmax)
-    
+    return (xmin, ymin, zmin), (xmax, ymax, zmax)
+end
+
+function _record_clear_box!(cmd::CommandBuffer, state::HeatDiffusionState,
+                            cmin::NTuple{3, Int}, cmax::NTuple{3, Int}, clear_masks::Bool)
+    bw = cmax[1] - cmin[1] + 1
+    bh = cmax[2] - cmin[2] + 1
+    bd = cmax[3] - cmin[3] + 1
+    (bw <= 0 || bh <= 0 || bd <= 0) && return
+
+    cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_clear_box)
+    cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_clear_box, 0, [state.ds_clear_box], [])
+    pc_cb = ClearBoxPC(
+        Int32(cmin[1] - 1), Int32(cmin[2] - 1), Int32(cmin[3] - 1), Int32(0),
+        Int32(cmax[1] - 1), Int32(cmax[2] - 1), Int32(cmax[3] - 1), Int32(clear_masks ? 1 : 0)
+    )
+    ref_cb = Ref(pc_cb)
+    GC.@preserve ref_cb begin
+        cmd_push_constants(cmd, state.layout_clear_box, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_cb), Base.unsafe_convert(Ptr{Cvoid}, ref_cb))
+    end
+    cmd_dispatch(cmd, cld(bw, 8), cld(bh, 8), cld(bd, 8))
+    cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT)],
+                         BufferMemoryBarrier[], ImageMemoryBarrier[];
+                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+end
+
+function _record_seed_init!(cmd::CommandBuffer, state::HeatDiffusionState,
+                            seed_x::Int, seed_y::Int, seed_z::Int, seed_radius::Int,
+                            target_is_ping::Bool,
+                            inv_dx2::Float32, inv_dy2::Float32, inv_dz2::Float32)
+    bmin, bmax = _compute_seed_box(state, seed_x, seed_y, seed_z, seed_radius)
+    bw = bmax[1] - bmin[1] + 1
+    bh = bmax[2] - bmin[2] + 1
+    bd = bmax[3] - bmin[3] + 1
+
+    cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_seed_init)
+    ds_seed = target_is_ping ? state.ds_seed_ping : state.ds_seed_pong
+    cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_seed_init, 0, [ds_seed], [])
+
+    pc_seed = SeedInitPC(
+        Int32(seed_x - 1), Int32(seed_y - 1), Int32(seed_z - 1), Int32(seed_radius),
+        Int32(bmin[1] - 1), Int32(bmin[2] - 1), Int32(bmin[3] - 1), Int32(0),
+        inv_dx2, inv_dy2, inv_dz2, 0.0f0
+    )
+    ref_seed = Ref(pc_seed)
+    GC.@preserve ref_seed begin
+        cmd_push_constants(cmd, state.layout_seed_init, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_seed), Base.unsafe_convert(Ptr{Cvoid}, ref_seed))
+    end
+    cmd_dispatch(cmd, cld(bw, 8), cld(bh, 8), cld(bd, 8))
+    cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT)],
+                         BufferMemoryBarrier[], ImageMemoryBarrier[];
+                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+    return bmin, bmax
+end
+
+function _record_diffusion_steps!(cmd::CommandBuffer, state::HeatDiffusionState, n_steps::Int,
+                                  xmin::Int, ymin::Int, zmin::Int, xmax::Int, ymax::Int, zmax::Int,
+                                  dt::Float32, inv_dx2::Float32, inv_dy2::Float32, inv_dz2::Float32;
+                                  start_is_ping::Bool=state.current_buffer_is_ping)::Bool
+    n_steps <= 0 && return start_is_ping
+    bw = xmax - xmin + 1
+    bh = ymax - ymin + 1
+    bd = zmax - zmin + 1
     gx = cld(bw, 8)
     gy = cld(bh, 8)
     gz = cld(bd, 8)
-    
-    # DEBUG
-    # println("[HeatDiffusion] total_steps=$total_steps, R=$R, bbox=($bw x $bh x $bd), workgroups=($gx x $gy x $gz)")
-    
-    cmd = state.compute_cmd_buffer
-    unwrap(reset_command_buffer(cmd))
-    begin_info = CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-    unwrap(begin_command_buffer(cmd, begin_info))
-    
     barrier_compute = MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT)
-    
-    # Push constants for bounding box
-    box_min_glsl = Int32[xmin - 1, ymin - 1, zmin - 1, 0]
-    box_max_glsl = Int32[xmax - 1, ymax - 1, zmax - 1, 0]
-    
     ep = state.current_edge_params
     pc_diffuse = DiffuseStepPC(
         dt, Int32(1), Int32(state.seed_x - 1), Int32(state.seed_y - 1),
-        box_min_glsl[1], box_min_glsl[2], box_min_glsl[3], Int32(state.seed_z - 1),
-        box_max_glsl[1], box_max_glsl[2], box_max_glsl[3], Int32(state.seed_radius),
+        Int32(xmin - 1), Int32(ymin - 1), Int32(zmin - 1), Int32(state.seed_z - 1),
+        Int32(xmax - 1), Int32(ymax - 1), Int32(zmax - 1), Int32(state.seed_radius),
         inv_dx2, inv_dy2, inv_dz2, state.current_s_boost,
         ep[1], ep[2], ep[3], ep[4], ep[5], ep[6],
         ep[7], ep[8], ep[9], ep[10], ep[11], ep[12]
     )
-    
-    # ── Diffusion steps (continue from current ping/pong state) ──
     cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_diffuse_step)
-    
-    is_ping = state.current_buffer_is_ping
-    for k in 1:n_steps
-        if is_ping
-            cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_diffuse_step, 0, [state.ds_diffuse_ping_to_pong], [])
-        else
-            cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_diffuse_step, 0, [state.ds_diffuse_pong_to_ping], [])
+    ref_diffuse = Ref(pc_diffuse)
+    is_ping = start_is_ping
+    GC.@preserve ref_diffuse begin
+        pc_ptr = Base.unsafe_convert(Ptr{Cvoid}, ref_diffuse)
+        pc_sz = sizeof(pc_diffuse)
+        for _ in 1:n_steps
+            ds = is_ping ? state.ds_diffuse_ping_to_pong : state.ds_diffuse_pong_to_ping
+            cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_diffuse_step, 0, [ds], [])
+            cmd_push_constants(cmd, state.layout_diffuse_step, SHADER_STAGE_COMPUTE_BIT, 0, pc_sz, pc_ptr)
+            cmd_dispatch(cmd, gx, gy, gz)
+            cmd_pipeline_barrier(cmd, [barrier_compute], BufferMemoryBarrier[], ImageMemoryBarrier[];
+                                 src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+            is_ping = !is_ping
         end
-        ref_diffuse = Ref(pc_diffuse)
-        GC.@preserve ref_diffuse begin
-            cmd_push_constants(cmd, state.layout_diffuse_step, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_diffuse), Base.unsafe_convert(Ptr{Cvoid}, ref_diffuse))
-        end
-        cmd_dispatch(cmd, gx, gy, gz)
-        cmd_pipeline_barrier(cmd, [barrier_compute], BufferMemoryBarrier[], ImageMemoryBarrier[];
-                             src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
-        is_ping = !is_ping
     end
-    
-    # ── Extract mask ──
+    return is_ping
+end
+
+function _record_extract_and_dilate!(cmd::CommandBuffer, state::HeatDiffusionState, is_ping::Bool,
+                                     xmin::Int, ymin::Int, zmin::Int, xmax::Int, ymax::Int, zmax::Int,
+                                     theta::Float32, tau::Float32, dilation_radius::Int, copy_box_to_cpu::Bool)
+    bw = xmax - xmin + 1
+    bh = ymax - ymin + 1
+    bd = zmax - zmin + 1
+    gx = cld(bw, 8)
+    gy = cld(bh, 8)
+    gz = cld(bd, 8)
+    box_min_glsl = Int32[xmin - 1, ymin - 1, zmin - 1, 0]
+    box_max_glsl = Int32[xmax - 1, ymax - 1, zmax - 1, 0]
+    barrier_compute = MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT)
+
     cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_extract_mask)
     ds_extract = is_ping ? state.ds_extract_from_ping : state.ds_extract_from_pong
     cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_extract_mask, 0, [ds_extract], [])
-    
     pc_extract = ExtractMaskPC(
         theta, tau, Int32(1), Int32(1),
         box_min_glsl[1], box_min_glsl[2], box_min_glsl[3], Int32(0),
@@ -2285,14 +2416,13 @@ function run_incremental_steps!(state::HeatDiffusionState, ctx, n_steps::Int;
     end
     cmd_dispatch(cmd, gx, gy, gz)
 
-    # ── Dilate mask (img_mask_raw -> img_mask) ──
     cmd_pipeline_barrier(cmd, [barrier_compute], BufferMemoryBarrier[], ImageMemoryBarrier[];
                          src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
     cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_dilate_mask)
     cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_dilate_mask, 0, [state.ds_dilate_mask], [])
     pc_dilate = DilateMaskPC(
-        Int32(state.current_dilation_radius), Int32(1), Int32(0), Int32(0),
+        Int32(clamp(dilation_radius, 0, 3)), Int32(1), Int32(0), Int32(0),
         box_min_glsl[1], box_min_glsl[2], box_min_glsl[3], Int32(0),
         box_max_glsl[1], box_max_glsl[2], box_max_glsl[3], Int32(0)
     )
@@ -2301,13 +2431,12 @@ function run_incremental_steps!(state::HeatDiffusionState, ctx, n_steps::Int;
         cmd_push_constants(cmd, state.layout_dilate_mask, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_dilate), Base.unsafe_convert(Ptr{Cvoid}, ref_dilate))
     end
     cmd_dispatch(cmd, gx, gy, gz)
-    
+
     if copy_box_to_cpu && state.staging_box_buf !== nothing
-        barrier_comp_to_xfer = MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_READ_BIT)
-        cmd_pipeline_barrier(cmd, [barrier_comp_to_xfer], BufferMemoryBarrier[], ImageMemoryBarrier[];
+        cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_READ_BIT)],
+                             BufferMemoryBarrier[], ImageMemoryBarrier[];
                              src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
-        
         region = BufferImageCopy(
             0, 0, 0,
             ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1),
@@ -2315,25 +2444,158 @@ function run_incremental_steps!(state::HeatDiffusionState, ctx, n_steps::Int;
             Extent3D(bw, bh, bd)
         )
         cmd_copy_image_to_buffer(cmd, state.img_mask, IMAGE_LAYOUT_GENERAL, state.staging_box_buf, [region])
-        
-        barrier_xfer_to_host = MemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_HOST_READ_BIT)
-        cmd_pipeline_barrier(cmd, [barrier_xfer_to_host], BufferMemoryBarrier[], ImageMemoryBarrier[];
+        cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_HOST_READ_BIT)],
+                             BufferMemoryBarrier[], ImageMemoryBarrier[];
                              src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT,
                              dst_stage_mask=PIPELINE_STAGE_HOST_BIT)
     else
         cmd_pipeline_barrier(cmd, [barrier_compute], BufferMemoryBarrier[], ImageMemoryBarrier[];
                              src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             dst_stage_mask=PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+                             dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
     end
-    
+end
+
+"""
+    seed_only!(state, ctx, seed_x, seed_y, seed_z; seed_radius=3, spacing=state.spacing, s_boost=1.0f0)
+
+Initialize the heat field with a single seed point at (seed_x, seed_y, seed_z)
+using a fast bounding-box GPU clear (never clears the full 3D volume).
+"""
+function seed_only!(state::HeatDiffusionState, ctx, seed_x::Int, seed_y::Int, seed_z::Int;
+                     seed_radius::Int=3, spacing::NTuple{3, Real}=state.spacing, s_boost::Float32=1.0f0,
+                     edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params)
+    @assert state.is_initialized "Heat diffusion not initialized"
+    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
+    _ensure_layouts_ready!(state, ctx)
+
+    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
+    state.current_s_boost = s_boost
+    state.current_edge_params = _normalize_edge_params(edge_params)
+    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
+
+    smin, smax = _compute_seed_box(state, seed_x, seed_y, seed_z, seed_radius)
+    cmin = state.has_dirty_box ? (min(state.dirty_box_min[1], smin[1]), min(state.dirty_box_min[2], smin[2]), min(state.dirty_box_min[3], smin[3])) : smin
+    cmax = state.has_dirty_box ? (max(state.dirty_box_max[1], smax[1]), max(state.dirty_box_max[2], smax[2]), max(state.dirty_box_max[3], smax[3])) : smax
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    _record_clear_box!(cmd, state, cmin, cmax, true)
+    _record_seed_init!(cmd, state, seed_x, seed_y, seed_z, seed_radius, true, inv_dx2, inv_dy2, inv_dz2)
+
     unwrap(end_command_buffer(cmd))
     submit_info = SubmitInfo([], [], [cmd], [])
     unwrap(reset_fences(dev, [state.compute_fence]))
     unwrap(queue_submit(ctx.graphics_queue, [submit_info]; fence=state.compute_fence))
     unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
-    
+
+    state.current_buffer_is_ping = true
+    state.accumulated_steps = 0
+    state.seed_x = seed_x
+    state.seed_y = seed_y
+    state.seed_z = seed_z
+    state.seed_radius = seed_radius
+    state.current_box_min = smin
+    state.current_box_max = smax
+    state.dirty_box_min = smin
+    state.dirty_box_max = smax
+    state.has_dirty_box = true
+    @debug "[HeatDiffusion] Seeded at ($seed_x, $seed_y, $seed_z)"
+end
+
+"""
+    stamp_seed_without_clear!(state, ctx, seed_x, seed_y, seed_z; ...)
+
+Injects a new seed along a Wand drag stroke directly into the active GPU heat buffer
+without clearing previously accumulated heat, expanding `current_box_min/max`.
+"""
+function stamp_seed_without_clear!(state::HeatDiffusionState, ctx, seed_x::Int, seed_y::Int, seed_z::Int;
+                                   seed_radius::Int=1, spacing::NTuple{3, Real}=state.spacing, s_boost::Float32=state.current_s_boost,
+                                   edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params)
+    @assert state.is_initialized "Heat diffusion not initialized"
+    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
+    _ensure_layouts_ready!(state, ctx)
+
+    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
+    state.current_s_boost = s_boost
+    state.current_edge_params = _normalize_edge_params(edge_params)
+    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    smin, smax = _record_seed_init!(cmd, state, seed_x, seed_y, seed_z, seed_radius, state.current_buffer_is_ping, inv_dx2, inv_dy2, inv_dz2)
+
+    unwrap(end_command_buffer(cmd))
+    submit_info = SubmitInfo([], [], [cmd], [])
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [submit_info]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+
+    state.seed_x = seed_x
+    state.seed_y = seed_y
+    state.seed_z = seed_z
+    state.seed_radius = seed_radius
+    state.current_box_min = (min(state.current_box_min[1], smin[1]), min(state.current_box_min[2], smin[2]), min(state.current_box_min[3], smin[3]))
+    state.current_box_max = (max(state.current_box_max[1], smax[1]), max(state.current_box_max[2], smax[2]), max(state.current_box_max[3], smax[3]))
+    _expand_dirty_box!(state, state.current_box_min, state.current_box_max)
+end
+
+"""
+    run_incremental_steps!(state, ctx, n_steps; dt=0.16f0, theta=0.001f0, tau=0.0001f0, copy_box_to_cpu=false, extract_mask=copy_box_to_cpu, spacing=state.spacing, union_current=false)
+
+Runs `n_steps` additional diffusion steps on the GPU without re-seeding,
+continuing from whichever ping/pong buffer currently holds the latest data.
+"""
+function run_incremental_steps!(state::HeatDiffusionState, ctx, n_steps::Int;
+                                 dt::Float32=0.16f0, theta::Float32=0.001f0, tau::Float32=0.0001f0,
+                                 copy_box_to_cpu::Bool=false,
+                                 extract_mask::Bool=copy_box_to_cpu,
+                                 union_current::Bool=false,
+                                 spacing::NTuple{3, Real}=state.spacing, s_boost::Float32=state.current_s_boost,
+                                 edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params,
+                                 dilation_radius::Int=state.current_dilation_radius)
+    @assert state.is_initialized "Heat diffusion not initialized"
+    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
+    n_steps <= 0 && !copy_box_to_cpu && !extract_mask && return
+    _ensure_layouts_ready!(state, ctx)
+
+    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
+    state.current_s_boost = s_boost
+    state.current_edge_params = _normalize_edge_params(edge_params)
+    state.current_dilation_radius = clamp(dilation_radius, 0, 3)
+    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
+
+    total_steps = state.accumulated_steps + max(0, n_steps)
+    bmin, bmax = _compute_diffusion_box(state, total_steps; union_current=union_current)
+    xmin, ymin, zmin = bmin
+    xmax, ymax, zmax = bmax
+    state.current_box_min = bmin
+    state.current_box_max = bmax
+    _expand_dirty_box!(state, bmin, bmax)
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    is_ping = _record_diffusion_steps!(cmd, state, n_steps, xmin, ymin, zmin, xmax, ymax, zmax, dt, inv_dx2, inv_dy2, inv_dz2)
+    if extract_mask || copy_box_to_cpu
+        _record_extract_and_dilate!(cmd, state, is_ping, xmin, ymin, zmin, xmax, ymax, zmax, theta, tau, state.current_dilation_radius, copy_box_to_cpu)
+    end
+
+    unwrap(end_command_buffer(cmd))
+    submit_info = SubmitInfo([], [], [cmd], [])
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [submit_info]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+
     state.current_buffer_is_ping = is_ping
-    state.accumulated_steps += n_steps
+    state.accumulated_steps = total_steps
 end
 
 """
@@ -2601,8 +2863,732 @@ function apply_box_mask_to_segvol!(state::HeatDiffusionState, seg_vol::AbstractA
     return vox_count
 end
 
+"""
+    read_mask_box_from_staging(state::HeatDiffusionState) -> Union{Nothing, BitArray{3}}
+
+Reads the binary committed mask `(bw, bh, bd)` currently mapped in `state.staging_box_ptr`.
+"""
+function read_mask_box_from_staging(state::HeatDiffusionState)::Union{Nothing, BitArray{3}}
+    (!state.is_initialized || state.staging_box_ptr == C_NULL) && return nothing
+    xmin, ymin, zmin = state.current_box_min
+    xmax, ymax, zmax = state.current_box_max
+    bw = xmax - xmin + 1
+    bh = ymax - ymin + 1
+    bd = zmax - zmin + 1
+    (bw <= 0 || bh <= 0 || bd <= 0) && return nothing
+    ptr = Ptr{Float32}(state.staging_box_ptr)
+    out = falses(bw, bh, bd)
+    @inbounds for kz in 1:bd, ky in 1:bh, kx in 1:bw
+        val = unsafe_load(ptr, kx + (ky - 1) * bw + (kz - 1) * bw * bh)
+        if val > 0.5f0
+            out[kx, ky, kz] = true
+        end
+    end
+    return out
+end
+
+"""
+    read_heat_box_to_cpu(state::HeatDiffusionState, ctx) -> Union{Nothing, Array{Float32, 3}}
+
+Copies the continuous Float32 heat field `u` inside `state.current_box_min:state.current_box_max`
+from GPU (`img_u_ping`/`img_u_pong`) into a CPU `Array{Float32, 3}` using `staging_box_buf`.
+"""
+function read_heat_box_to_cpu(state::HeatDiffusionState, ctx)::Union{Nothing, Array{Float32, 3}}
+    (!state.is_initialized || ctx === nothing || state.staging_box_buf === nothing || state.staging_box_ptr == C_NULL) && return nothing
+    xmin, ymin, zmin = state.current_box_min
+    xmax, ymax, zmax = state.current_box_max
+    bw = xmax - xmin + 1
+    bh = ymax - ymin + 1
+    bd = zmax - zmin + 1
+    (bw <= 0 || bh <= 0 || bd <= 0) && return nothing
+    (bw * bh * bd * 4) > state.staging_box_capacity && return nothing
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    unwrap(reset_command_buffer(cmd))
+    begin_info = CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    unwrap(begin_command_buffer(cmd, begin_info))
+
+    barrier_comp_to_xfer = MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_READ_BIT)
+    cmd_pipeline_barrier(cmd, [barrier_comp_to_xfer], BufferMemoryBarrier[], ImageMemoryBarrier[];
+                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+
+    u_img = state.current_buffer_is_ping ? state.img_u_ping : state.img_u_pong
+    region = BufferImageCopy(
+        0, 0, 0,
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1),
+        Offset3D(Int32(xmin - 1), Int32(ymin - 1), Int32(zmin - 1)),
+        Extent3D(bw, bh, bd)
+    )
+    cmd_copy_image_to_buffer(cmd, u_img, IMAGE_LAYOUT_GENERAL, state.staging_box_buf, [region])
+
+    barrier_xfer_to_host = MemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_HOST_READ_BIT)
+    cmd_pipeline_barrier(cmd, [barrier_xfer_to_host], BufferMemoryBarrier[], ImageMemoryBarrier[];
+                         src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_HOST_BIT)
+
+    unwrap(end_command_buffer(cmd))
+    submit_info = SubmitInfo([], [], [cmd], [])
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [submit_info]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+
+    ptr = Ptr{Float32}(state.staging_box_ptr)
+    out = Array{Float32, 3}(undef, bw, bh, bd)
+    @inbounds for idx in 1:(bw * bh * bd)
+        out[idx] = unsafe_load(ptr, idx)
+    end
+    return out
+end
+
+function _copy_heat_box_metadata_to_undo!(state::HeatDiffusionState)
+    state.undo_accumulated_steps = state.accumulated_steps
+    state.undo_seed_x = state.seed_x
+    state.undo_seed_y = state.seed_y
+    state.undo_seed_z = state.seed_z
+    state.undo_seed_radius = state.seed_radius
+    state.undo_box_min = state.current_box_min
+    state.undo_box_max = state.current_box_max
+    state.undo_spacing = state.spacing
+    state.undo_s_boost = state.current_s_boost
+    state.undo_edge_params = state.current_edge_params
+    state.undo_dilation_radius = state.current_dilation_radius
+    state.undo_smoothing_sigma = state.current_smoothing_sigma
+end
+
+"""
+    backup_heat_state_gpu!(state::HeatDiffusionState, ctx) -> Bool
+
+Fast device-to-device Vulkan DMA snapshot of the current GPU heat field (`img_u_ping`/`pong`
+inside `current_box_min:current_box_max`) and solver state into `img_u_undo` before starting a new
+Heat-GDT edit so `Ctrl+Z` can reverse the GPU state cleanly without re-running diffusion.
+"""
+function backup_heat_state_gpu!(state::HeatDiffusionState, ctx)::Bool
+    (!state.is_initialized || ctx === nothing || state.img_u_undo === nothing || state.accumulated_steps <= 0 || state.seed_x <= 0) && return false
+    xmin, ymin, zmin = state.current_box_min
+    xmax, ymax, zmax = state.current_box_max
+    bw = xmax - xmin + 1
+    bh = ymax - ymin + 1
+    bd = zmax - zmin + 1
+    (bw <= 0 || bh <= 0 || bd <= 0) && return false
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    u_src = state.current_buffer_is_ping ? state.img_u_ping : state.img_u_pong
+    src_old_layout = IMAGE_LAYOUT_GENERAL
+    undo_old_layout = state.undo_img_layout_ready ? IMAGE_LAYOUT_GENERAL : IMAGE_LAYOUT_UNDEFINED
+
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    barriers_xfer = [
+        ImageMemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT | ACCESS_SHADER_READ_BIT, ACCESS_TRANSFER_READ_BIT,
+            src_old_layout, IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 0,
+            u_src, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)),
+        ImageMemoryBarrier(C_NULL, state.undo_img_layout_ready ? ACCESS_TRANSFER_READ_BIT : ACCESS_NONE, ACCESS_TRANSFER_WRITE_BIT,
+            undo_old_layout, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0,
+            state.img_u_undo, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1))
+    ]
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], barriers_xfer;
+                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_TRANSFER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+
+    off = Offset3D(Int32(xmin - 1), Int32(ymin - 1), Int32(zmin - 1))
+    copy_reg = ImageCopy(
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1), off,
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1), off,
+        Extent3D(bw, bh, bd)
+    )
+    cmd_copy_image(cmd, u_src, IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   state.img_u_undo, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [copy_reg])
+
+    barriers_back = [
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_READ_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
+            IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, IMAGE_LAYOUT_GENERAL, 0, 0,
+            u_src, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)),
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_TRANSFER_READ_BIT,
+            IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, IMAGE_LAYOUT_GENERAL, 0, 0,
+            state.img_u_undo, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1))
+    ]
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], barriers_back;
+                         src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_TRANSFER_BIT)
+
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+
+    state.undo_img_layout_ready = true
+    state.has_gpu_undo_snapshot = true
+    _copy_heat_box_metadata_to_undo!(state)
+    return true
+end
+
+function _finish_gpu_heat_restore!(state::HeatDiffusionState, ctx,
+                                   seed_xyz::NTuple{3, Int}, seed_radius::Int,
+                                   box_min::NTuple{3, Int}, box_max::NTuple{3, Int},
+                                   spacing::NTuple{3, Float64}, s_boost::Float32,
+                                   edge_params::NTuple{12, Float32}, dilation_radius::Int,
+                                   accumulated_steps::Int, theta::Float32)
+    state.current_buffer_is_ping = true
+    state.seed_x = seed_xyz[1]
+    state.seed_y = seed_xyz[2]
+    state.seed_z = seed_xyz[3]
+    state.seed_radius = seed_radius
+    state.current_box_min = box_min
+    state.current_box_max = box_max
+    state.spacing = spacing
+    state.current_s_boost = s_boost
+    state.current_edge_params = edge_params
+    state.current_dilation_radius = clamp(dilation_radius, 0, 3)
+    state.accumulated_steps = accumulated_steps
+    redilate_current_mask!(state, ctx, state.current_dilation_radius; theta=theta, copy_box_to_cpu=true)
+    return true
+end
+
+"""
+    restore_heat_state_gpu!(state::HeatDiffusionState, ctx; theta=0.001f0) -> Bool
+
+Restores `img_u_ping`, `img_mask`, and solver metadata directly on the GPU from
+`img_u_undo` using device-to-device DMA (consuming the single-slot GPU backup).
+"""
+function restore_heat_state_gpu!(state::HeatDiffusionState, ctx; theta::Float32=0.001f0)::Bool
+    (!state.is_initialized || ctx === nothing || state.img_u_undo === nothing || !state.has_gpu_undo_snapshot) && return false
+    _ensure_layouts_ready!(state, ctx)
+    xmin, ymin, zmin = state.undo_box_min
+    xmax, ymax, zmax = state.undo_box_max
+    bw = xmax - xmin + 1
+    bh = ymax - ymin + 1
+    bd = zmax - zmin + 1
+    (bw <= 0 || bh <= 0 || bd <= 0) && return false
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    subres = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
+    cmin = state.has_dirty_box ? (min(state.dirty_box_min[1], xmin), min(state.dirty_box_min[2], ymin), min(state.dirty_box_min[3], zmin)) : (xmin, ymin, zmin)
+    cmax = state.has_dirty_box ? (max(state.dirty_box_max[1], xmax), max(state.dirty_box_max[2], ymax), max(state.dirty_box_max[3], zmax)) : (xmax, ymax, zmax)
+
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    # Box-only clear of stale heat & mask voxels instead of full-volume wipe
+    _record_clear_box!(cmd, state, cmin, cmax, true)
+
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], [
+        ImageMemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0, state.img_u_ping, subres),
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_TRANSFER_READ_BIT,
+            IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 0, state.img_u_undo, subres)
+    ]; src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+
+    off = Offset3D(Int32(xmin - 1), Int32(ymin - 1), Int32(zmin - 1))
+    copy_reg = ImageCopy(
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1), off,
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1), off,
+        Extent3D(bw, bh, bd)
+    )
+    cmd_copy_image(cmd, state.img_u_undo, IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   state.img_u_ping, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [copy_reg])
+
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], [
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
+            IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_u_ping, subres),
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_READ_BIT, ACCESS_TRANSFER_READ_BIT,
+            IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_u_undo, subres)
+    ]; src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_TRANSFER_BIT)
+
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+
+    state.has_gpu_undo_snapshot = false
+    state.dirty_box_min = (xmin, ymin, zmin)
+    state.dirty_box_max = (xmax, ymax, zmax)
+    state.has_dirty_box = true
+    return _finish_gpu_heat_restore!(
+        state, ctx,
+        (state.undo_seed_x, state.undo_seed_y, state.undo_seed_z),
+        state.undo_seed_radius,
+        state.undo_box_min, state.undo_box_max,
+        state.undo_spacing, state.undo_s_boost, state.undo_edge_params,
+        state.undo_dilation_radius, state.undo_accumulated_steps, theta
+    )
+end
+
+"""
+    upload_heat_box_to_gpu!(state::HeatDiffusionState, ctx, u_box::Array{Float32, 3},
+                            box_min::NTuple{3, Int}, box_max::NTuple{3, Int}; ...) -> Bool
+
+Uploads a saved Float32 bounding-box heat tensor `u_box` back into GPU `img_u_ping`
+via `staging_box_buf` and re-extracts the binary mask (enabling multi-step Heat-GDT undo).
+"""
+function upload_heat_box_to_gpu!(state::HeatDiffusionState, ctx, u_box::Array{Float32, 3},
+                                 box_min::NTuple{3, Int}, box_max::NTuple{3, Int};
+                                 seed_xyz::NTuple{3, Int}, seed_radius::Int=1,
+                                 spacing::NTuple{3, Float64}=state.spacing,
+                                 s_boost::Float32=1.0f0,
+                                 edge_params::NTuple{12, Float32}=state.current_edge_params,
+                                 dilation_radius::Int=0,
+                                 accumulated_steps::Int=1,
+                                 theta::Float32=0.001f0)::Bool
+    (!state.is_initialized || ctx === nothing || state.staging_box_buf === nothing || state.staging_box_ptr == C_NULL) && return false
+    _ensure_layouts_ready!(state, ctx)
+    bw, bh, bd = size(u_box)
+    expected = (box_max[1] - box_min[1] + 1, box_max[2] - box_min[2] + 1, box_max[3] - box_min[3] + 1)
+    ((bw, bh, bd) != expected || bw <= 0 || bh <= 0 || bd <= 0) && return false
+    n_bytes = length(u_box) * sizeof(Float32)
+    n_bytes > state.staging_box_capacity && return false
+
+    unsafe_copyto!(Ptr{Float32}(state.staging_box_ptr), pointer(u_box), length(u_box))
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    subres = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
+    cmin = state.has_dirty_box ? (min(state.dirty_box_min[1], box_min[1]), min(state.dirty_box_min[2], box_min[2]), min(state.dirty_box_min[3], box_min[3])) : box_min
+    cmax = state.has_dirty_box ? (max(state.dirty_box_max[1], box_max[1]), max(state.dirty_box_max[2], box_max[2]), max(state.dirty_box_max[3], box_max[3])) : box_max
+
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    _record_clear_box!(cmd, state, cmin, cmax, true)
+
+    cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_HOST_WRITE_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_READ_BIT | ACCESS_TRANSFER_WRITE_BIT)],
+                         BufferMemoryBarrier[], [
+        ImageMemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0, state.img_u_ping, subres)
+    ]; src_stage_mask=PIPELINE_STAGE_HOST_BIT | PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+
+    region = BufferImageCopy(
+        0, 0, 0,
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1),
+        Offset3D(Int32(box_min[1] - 1), Int32(box_min[2] - 1), Int32(box_min[3] - 1)),
+        Extent3D(bw, bh, bd)
+    )
+    cmd_copy_buffer_to_image(cmd, state.staging_box_buf, state.img_u_ping, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [region])
+
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], [
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
+            IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_u_ping, subres)
+    ]; src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+
+    state.has_gpu_undo_snapshot = false
+    state.dirty_box_min = box_min
+    state.dirty_box_max = box_max
+    state.has_dirty_box = true
+    return _finish_gpu_heat_restore!(
+        state, ctx, seed_xyz, seed_radius, box_min, box_max,
+        spacing, s_boost, edge_params, dilation_radius, accumulated_steps, theta
+    )
+end
+
 
 # ─── GPU Direct Slice Rendering ──────────────────────────────────────────
+
+struct SliceRenderTarget
+    tex::Any
+    slice_dim::Int
+    slice_idx::Int
+end
+
+@inline function _pack_slice_pc(
+    theta::Float32, slice_dim::Int, slice_idx::Int, active_id::UInt32,
+    dilation_radius::Int, use_box::Bool,
+    box_min::NTuple{3, Int}, box_max::NTuple{3, Int}
+)::Vector{UInt32}
+    dil_r = Int32(clamp(dilation_radius, 0, 3))
+    ubox = Int32(use_box ? 1 : 0)
+    return UInt32[
+        reinterpret(UInt32, theta),
+        reinterpret(UInt32, Int32(slice_dim)),
+        reinterpret(UInt32, Int32(slice_idx)),
+        active_id,
+        reinterpret(UInt32, dil_r),
+        reinterpret(UInt32, ubox),
+        UInt32(0),
+        UInt32(0),
+        reinterpret(UInt32, Int32(box_min[1] - 1)),
+        reinterpret(UInt32, Int32(box_min[2] - 1)),
+        reinterpret(UInt32, Int32(box_min[3] - 1)),
+        UInt32(0),
+        reinterpret(UInt32, Int32(box_max[1] - 1)),
+        reinterpret(UInt32, Int32(box_max[2] - 1)),
+        reinterpret(UInt32, Int32(box_max[3] - 1)),
+        UInt32(0),
+    ]
+end
+
+"""
+    upload_mask_box_to_gpu!(state, ctx, seg_vol, label_val, box_min, box_max) -> Bool
+
+Copies the binary lesion mask `(seg_vol[box] .== label_val)` for `box_min:box_max` into
+the mapped persistent staging buffer and transfers it into `state.img_mask` on the GPU.
+Enables sub-millisecond direct Vulkan compute slice rendering during Ctrl+Scroll post-hoc sizing.
+"""
+function upload_mask_box_to_gpu!(
+    state::HeatDiffusionState, ctx,
+    seg_vol::AbstractArray{T, 3}, label_val,
+    box_min::NTuple{3, Int}, box_max::NTuple{3, Int}
+)::Bool where {T}
+    (!state.is_initialized || ctx === nothing || state.staging_box_buf === nothing || state.staging_box_ptr == C_NULL) && return false
+    bw = box_max[1] - box_min[1] + 1
+    bh = box_max[2] - box_min[2] + 1
+    bd = box_max[3] - box_min[3] + 1
+    (bw <= 0 || bh <= 0 || bd <= 0) && return false
+    n_vox = bw * bh * bd
+    (n_vox * sizeof(Float32)) > state.staging_box_capacity && return false
+
+    lbl = T(label_val)
+    dst_ptr = Ptr{Float32}(state.staging_box_ptr)
+    idx = 0
+    @inbounds for z in box_min[3]:box_max[3], y in box_min[2]:box_max[2], x in box_min[1]:box_max[1]
+        idx += 1
+        unsafe_store!(dst_ptr, seg_vol[x, y, z] == lbl ? 1.0f0 : 0.0f0, idx)
+    end
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    subres = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
+
+    _ensure_layouts_ready!(state, ctx)
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_HOST_WRITE_BIT, ACCESS_TRANSFER_READ_BIT)],
+                         BufferMemoryBarrier[], [
+        ImageMemoryBarrier(C_NULL, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_TRANSFER_WRITE_BIT,
+            IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_mask, subres)
+    ]; src_stage_mask=PIPELINE_STAGE_HOST_BIT | PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage_mask=PIPELINE_STAGE_TRANSFER_BIT)
+
+    region = BufferImageCopy(
+        0, 0, 0,
+        ImageSubresourceLayers(IMAGE_ASPECT_COLOR_BIT, 0, 0, 1),
+        Offset3D(Int32(box_min[1] - 1), Int32(box_min[2] - 1), Int32(box_min[3] - 1)),
+        Extent3D(UInt32(bw), UInt32(bh), UInt32(bd))
+    )
+    cmd_copy_buffer_to_image(cmd, state.staging_box_buf, state.img_mask, IMAGE_LAYOUT_GENERAL, [region])
+
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], [
+        ImageMemoryBarrier(C_NULL, ACCESS_TRANSFER_WRITE_BIT, ACCESS_SHADER_READ_BIT,
+            IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_GENERAL, 0, 0, state.img_mask, subres)
+    ]; src_stage_mask=PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+    unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+    return true
+end
+
+"""
+    render_slices_to_textures!(state, ctx, targets::Vector{SliceRenderTarget}, active_id::UInt32; ...) -> Bool
+
+Batches slice rendering across multiple `VkTexture` panels into a single GPU command buffer
+submission using `slice_heat_to_texture.spv`. Reads/updates `img_tex` in-place so shrunk voxels
+matching `active_id` inside `[box_min, box_max]` are cleared without touching other lesions.
+"""
+function _record_render_slices!(
+    cmd::CommandBuffer, dev::Device, state::HeatDiffusionState,
+    targets::AbstractVector{SliceRenderTarget}, active_id::UInt32, is_ping::Bool;
+    source::Symbol=:heat, theta::Float32=0.001f0,
+    dilation_radius::Int=state.current_dilation_radius,
+    use_box::Bool=false,
+    box_min::NTuple{3, Int}=state.current_box_min,
+    box_max::NTuple{3, Int}=state.current_box_max
+)
+    isempty(targets) && return Any[]
+    src_view = if source === :mask
+        state.view_mask
+    elseif is_ping
+        state.view_u_ping
+    else
+        state.view_u_pong
+    end
+
+    pool = state.ds_slice_pool
+    n_cnt = min(length(targets), length(pool))
+    writes = WriteDescriptorSet[]
+    sizehint!(writes, 2 * n_cnt)
+    for k in 1:n_cnt
+        ds = pool[k]
+        tex = targets[k].tex
+        push!(writes, WriteDescriptorSet(ds, 0, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            [DescriptorImageInfo(state.dummy_sampler, src_view, IMAGE_LAYOUT_GENERAL)], [], []))
+        push!(writes, WriteDescriptorSet(ds, 1, 0, DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            [DescriptorImageInfo(state.dummy_sampler, tex.view, IMAGE_LAYOUT_GENERAL)], [], []))
+    end
+    update_descriptor_sets(dev, writes, [])
+
+    subres = ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
+    barriers_in = ImageMemoryBarrier[
+        ImageMemoryBarrier(
+            C_NULL, ACCESS_SHADER_READ_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
+            IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, IMAGE_LAYOUT_GENERAL,
+            0, 0, targets[k].tex.image, subres
+        ) for k in 1:n_cnt
+    ]
+    cmd_pipeline_barrier(cmd, [MemoryBarrier(C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT)],
+                         BufferMemoryBarrier[], barriers_in;
+                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+
+    cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_slice)
+    pc_keep = Any[]
+    for k in 1:n_cnt
+        tgt = targets[k]
+        cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_slice, 0, [pool[k]], [])
+        pc_u32 = _pack_slice_pc(theta, tgt.slice_dim, tgt.slice_idx, active_id, dilation_radius, use_box, box_min, box_max)
+        push!(pc_keep, pc_u32)
+        GC.@preserve pc_u32 begin
+            cmd_push_constants(cmd, state.layout_slice, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_u32), Ptr{Cvoid}(pointer(pc_u32)))
+        end
+        cmd_dispatch(cmd, cld(tgt.tex.width, 8), cld(tgt.tex.height, 8), 1)
+    end
+
+    barriers_out = ImageMemoryBarrier[
+        ImageMemoryBarrier(
+            C_NULL, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT,
+            IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            0, 0, targets[k].tex.image, subres
+        ) for k in 1:n_cnt
+    ]
+    cmd_pipeline_barrier(cmd, MemoryBarrier[], BufferMemoryBarrier[], barriers_out;
+                         src_stage_mask=PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         dst_stage_mask=PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+    return pc_keep
+end
+
+"""
+    render_slices_to_textures!(state, ctx, targets::Vector{SliceRenderTarget}, active_id::UInt32; ...) -> Bool
+
+Batches slice rendering across multiple `VkTexture` panels into a single GPU command buffer
+submission using `slice_heat_to_texture.spv`. Reads/updates `img_tex` in-place so shrunk voxels
+matching `active_id` inside `[box_min, box_max]` are cleared without touching other lesions.
+"""
+function render_slices_to_textures!(
+    state::HeatDiffusionState, ctx, targets::Vector{SliceRenderTarget}, active_id::UInt32;
+    source::Symbol=:heat, theta::Float32=0.001f0,
+    dilation_radius::Int=state.current_dilation_radius,
+    use_box::Bool=false,
+    box_min::NTuple{3, Int}=state.current_box_min,
+    box_max::NTuple{3, Int}=state.current_box_max
+)::Bool
+    isempty(targets) && return true
+    (!state.is_initialized || ctx === nothing) && return false
+
+    dev = ctx.device
+    pool = state.ds_slice_pool
+    n_pool = length(pool)
+    n_pool == 0 && return false
+
+    for chunk_start in 1:n_pool:length(targets)
+        chunk_end = min(length(targets), chunk_start + n_pool - 1)
+        sub_targets = @view targets[chunk_start:chunk_end]
+        cmd = state.compute_cmd_buffer
+        unwrap(reset_command_buffer(cmd))
+        unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+        pc_keep = _record_render_slices!(
+            cmd, dev, state, sub_targets, active_id, state.current_buffer_is_ping;
+            source=source, theta=theta, dilation_radius=dilation_radius,
+            use_box=use_box, box_min=box_min, box_max=box_max
+        )
+        unwrap(end_command_buffer(cmd))
+        unwrap(reset_fences(dev, [state.compute_fence]))
+        GC.@preserve pc_keep begin
+            unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+            unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+        end
+    end
+    return true
+end
+
+"""
+    seed_and_step_and_render!(state, ctx, seed_x, seed_y, seed_z, n_steps, targets, active_id; ...)
+
+Zero-copy GPU Press/1-Click pipeline: executes box-only clear + seed init + `n_steps` diffusion +
+batched GPU slice texture rendering inside a SINGLE command buffer submission (0 GPU→CPU transfers).
+"""
+function seed_and_step_and_render!(
+    state::HeatDiffusionState, ctx,
+    seed_x::Int, seed_y::Int, seed_z::Int,
+    n_steps::Int,
+    targets::Vector{SliceRenderTarget},
+    active_id::UInt32;
+    seed_radius::Int=1,
+    dt::Float32=0.16f0,
+    theta::Float32=0.001f0,
+    dilation_radius::Int=state.current_dilation_radius,
+    spacing::NTuple{3, Real}=state.spacing,
+    s_boost::Float32=1.0f0,
+    edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params,
+    clear_masks::Bool=false
+)::Bool
+    @assert state.is_initialized "Heat diffusion not initialized"
+    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
+    _ensure_layouts_ready!(state, ctx)
+
+    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
+    state.current_s_boost = s_boost
+    state.current_edge_params = _normalize_edge_params(edge_params)
+    state.current_dilation_radius = clamp(dilation_radius, 0, 3)
+    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
+
+    state.seed_x = seed_x
+    state.seed_y = seed_y
+    state.seed_z = seed_z
+    state.seed_radius = seed_radius
+    state.accumulated_steps = 0
+
+    smin, smax = _compute_seed_box(state, seed_x, seed_y, seed_z, seed_radius)
+    total_steps = max(0, n_steps)
+    bmin, bmax = total_steps > 0 ? _compute_diffusion_box(state, total_steps) : (smin, smax)
+    cmin = state.has_dirty_box ? (min(state.dirty_box_min[1], smin[1]), min(state.dirty_box_min[2], smin[2]), min(state.dirty_box_min[3], smin[3])) : smin
+    cmax = state.has_dirty_box ? (max(state.dirty_box_max[1], smax[1]), max(state.dirty_box_max[2], smax[2]), max(state.dirty_box_max[3], smax[3])) : smax
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    _record_clear_box!(cmd, state, cmin, cmax, clear_masks)
+    _record_seed_init!(cmd, state, seed_x, seed_y, seed_z, seed_radius, true, inv_dx2, inv_dy2, inv_dz2)
+    is_ping = _record_diffusion_steps!(cmd, state, total_steps, bmin[1], bmin[2], bmin[3], bmax[1], bmax[2], bmax[3], dt, inv_dx2, inv_dy2, inv_dz2; start_is_ping=true)
+
+    n_pool = length(state.ds_slice_pool)
+    inline_cnt = n_pool > 0 ? min(length(targets), n_pool) : 0
+    pc_keep = inline_cnt > 0 ? _record_render_slices!(
+        cmd, dev, state, @view(targets[1:inline_cnt]), active_id, is_ping;
+        source=:heat, theta=theta, dilation_radius=state.current_dilation_radius,
+        use_box=true, box_min=bmin, box_max=bmax
+    ) : Any[]
+
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    GC.@preserve pc_keep begin
+        unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+        unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+    end
+
+    state.current_buffer_is_ping = is_ping
+    state.accumulated_steps = total_steps
+    state.current_box_min = bmin
+    state.current_box_max = bmax
+    state.dirty_box_min = bmin
+    state.dirty_box_max = bmax
+    state.has_dirty_box = true
+
+    if inline_cnt < length(targets)
+        render_slices_to_textures!(
+            state, ctx, targets[(inline_cnt + 1):end], active_id;
+            source=:heat, theta=theta, dilation_radius=state.current_dilation_radius,
+            use_box=true, box_min=bmin, box_max=bmax
+        )
+    end
+    return true
+end
+
+"""
+    step_and_render!(state, ctx, n_steps, targets, active_id; ...)
+
+Zero-copy GPU Wand Tick / Drag pipeline: optionally stamps intermediate drag seeds into active heat,
+runs `n_steps` diffusion, and renders all visible panels' Mask VkTextures inside a SINGLE submission
+(0 GPU→CPU transfers, skips extract_mask/dilate_mask).
+"""
+function step_and_render!(
+    state::HeatDiffusionState, ctx,
+    n_steps::Int,
+    targets::Vector{SliceRenderTarget},
+    active_id::UInt32;
+    dt::Float32=0.16f0,
+    theta::Float32=0.001f0,
+    dilation_radius::Int=state.current_dilation_radius,
+    spacing::NTuple{3, Real}=state.spacing,
+    s_boost::Float32=state.current_s_boost,
+    edge_params::Union{NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=state.current_edge_params,
+    extra_seeds::Union{Nothing, Vector{NTuple{3, Int}}}=nothing,
+    seed_radius::Int=1,
+    union_current::Bool=false
+)::Bool
+    @assert state.is_initialized "Heat diffusion not initialized"
+    @assert state.diffusivity_uploaded "Diffusivity not uploaded"
+    _ensure_layouts_ready!(state, ctx)
+
+    state.spacing = (Float64(spacing[1]), Float64(spacing[2]), Float64(spacing[3]))
+    state.current_s_boost = s_boost
+    state.current_edge_params = _normalize_edge_params(edge_params)
+    state.current_dilation_radius = clamp(dilation_radius, 0, 3)
+    inv_dx2, inv_dy2, inv_dz2 = _compute_spacing_weights(state.spacing)
+
+    has_extra = extra_seeds !== nothing && !isempty(extra_seeds)
+    if has_extra
+        for (sx, sy, sz) in extra_seeds
+            smin, smax = _compute_seed_box(state, sx, sy, sz, seed_radius)
+            if state.current_box_min[1] <= state.current_box_max[1]
+                state.current_box_min = (min(state.current_box_min[1], smin[1]), min(state.current_box_min[2], smin[2]), min(state.current_box_min[3], smin[3]))
+                state.current_box_max = (max(state.current_box_max[1], smax[1]), max(state.current_box_max[2], smax[2]), max(state.current_box_max[3], smax[3]))
+            else
+                state.current_box_min = smin
+                state.current_box_max = smax
+            end
+        end
+        last_s = extra_seeds[end]
+        state.seed_x, state.seed_y, state.seed_z = last_s[1], last_s[2], last_s[3]
+        state.seed_radius = seed_radius
+    end
+
+    total_steps = state.accumulated_steps + max(0, n_steps)
+    bmin, bmax = _compute_diffusion_box(state, total_steps; union_current=(union_current || has_extra))
+
+    dev = ctx.device
+    cmd = state.compute_cmd_buffer
+    unwrap(reset_command_buffer(cmd))
+    unwrap(begin_command_buffer(cmd, CommandBufferBeginInfo(flags = COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)))
+
+    if has_extra
+        for (sx, sy, sz) in extra_seeds
+            _record_seed_init!(cmd, state, sx, sy, sz, seed_radius, state.current_buffer_is_ping, inv_dx2, inv_dy2, inv_dz2)
+        end
+    end
+
+    is_ping = _record_diffusion_steps!(cmd, state, max(0, n_steps), bmin[1], bmin[2], bmin[3], bmax[1], bmax[2], bmax[3], dt, inv_dx2, inv_dy2, inv_dz2; start_is_ping=state.current_buffer_is_ping)
+
+    n_pool = length(state.ds_slice_pool)
+    inline_cnt = n_pool > 0 ? min(length(targets), n_pool) : 0
+    pc_keep = inline_cnt > 0 ? _record_render_slices!(
+        cmd, dev, state, @view(targets[1:inline_cnt]), active_id, is_ping;
+        source=:heat, theta=theta, dilation_radius=state.current_dilation_radius,
+        use_box=true, box_min=bmin, box_max=bmax
+    ) : Any[]
+
+    unwrap(end_command_buffer(cmd))
+    unwrap(reset_fences(dev, [state.compute_fence]))
+    GC.@preserve pc_keep begin
+        unwrap(queue_submit(ctx.graphics_queue, [SubmitInfo([], [], [cmd], [])]; fence=state.compute_fence))
+        unwrap(wait_for_fences(dev, [state.compute_fence], true, typemax(UInt64)))
+    end
+
+    state.current_buffer_is_ping = is_ping
+    state.accumulated_steps = total_steps
+    state.current_box_min = bmin
+    state.current_box_max = bmax
+    _expand_dirty_box!(state, bmin, bmax)
+
+    if inline_cnt < length(targets)
+        render_slices_to_textures!(
+            state, ctx, targets[(inline_cnt + 1):end], active_id;
+            source=:heat, theta=theta, dilation_radius=state.current_dilation_radius,
+            use_box=true, box_min=bmin, box_max=bmax
+        )
+    end
+    return true
+end
 
 """
     render_slice_to_texture!(state, ctx, tex, slice_dim, slice_idx, active_id; theta=0.001f0, dilation_radius=state.current_dilation_radius)
@@ -2611,10 +3597,18 @@ Directly computes a 2D slice from the 3D heat mask (including 0..3 voxel morphol
 and writes it to `tex.image` (a VkTexture). Eliminates CPU roundtrips completely for UI preview rendering.
 """
 function render_slice_to_texture!(state::HeatDiffusionState, ctx, tex::Any, slice_dim::Int, slice_idx::Int, active_id::UInt32;
-                                  theta::Float32=0.001f0, dilation_radius::Int=state.current_dilation_radius)
+                                  theta::Float32=0.001f0, dilation_radius::Int=state.current_dilation_radius,
+                                  source::Symbol=:heat, use_box::Bool=false,
+                                  box_min::NTuple{3, Int}=state.current_box_min,
+                                  box_max::NTuple{3, Int}=state.current_box_max)
     dev = ctx.device
-    is_ping = state.current_buffer_is_ping
-    ds = is_ping ? state.ds_slice_ping : state.ds_slice_pong
+    ds = if source === :mask
+        state.ds_slice_mask
+    elseif state.current_buffer_is_ping
+        state.ds_slice_ping
+    else
+        state.ds_slice_pong
+    end
     
     # 1. Update descriptor set with the target texture view
     di = DescriptorImageInfo(state.dummy_sampler, tex.view, IMAGE_LAYOUT_GENERAL)
@@ -2628,7 +3622,7 @@ function render_slice_to_texture!(state::HeatDiffusionState, ctx, tex::Any, slic
     unwrap(begin_command_buffer(cmd, begin_info))
     
     barrier_to_general = ImageMemoryBarrier(
-        C_NULL, ACCESS_SHADER_READ_BIT, ACCESS_SHADER_WRITE_BIT,
+        C_NULL, ACCESS_SHADER_READ_BIT, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT,
         IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, IMAGE_LAYOUT_GENERAL,
         0, 0, tex.image, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
     )
@@ -2639,8 +3633,7 @@ function render_slice_to_texture!(state::HeatDiffusionState, ctx, tex::Any, slic
     cmd_bind_pipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, state.pipeline_slice)
     cmd_bind_descriptor_sets(cmd, PIPELINE_BIND_POINT_COMPUTE, state.layout_slice, 0, [ds], [])
     
-    dil_r = UInt32(clamp(dilation_radius, 0, 3))
-    pc_u32 = UInt32[reinterpret(UInt32, theta), UInt32(slice_dim), UInt32(slice_idx), active_id, dil_r]
+    pc_u32 = _pack_slice_pc(theta, slice_dim, slice_idx, active_id, dilation_radius, use_box, box_min, box_max)
     GC.@preserve pc_u32 begin
         cmd_push_constants(cmd, state.layout_slice, SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_u32), Ptr{Cvoid}(pointer(pc_u32)))
     end
@@ -2650,7 +3643,7 @@ function render_slice_to_texture!(state::HeatDiffusionState, ctx, tex::Any, slic
     cmd_dispatch(cmd, gx, gy, 1)
     
     barrier_to_read = ImageMemoryBarrier(
-        C_NULL, ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT,
+        C_NULL, ACCESS_SHADER_READ_BIT | ACCESS_SHADER_WRITE_BIT, ACCESS_SHADER_READ_BIT,
         IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         0, 0, tex.image, ImageSubresourceRange(IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1)
     )

@@ -77,10 +77,13 @@ _LYMPH_PREFIXES = ("neck_", "thoracic_", "axillary_", "abdominal_",
 
 
 _EXCLUDED_EXACT_MASKS = frozenset({
-    "body", "body_trunc", "body_extremities",
-    "torso_fat", "subcutaneous_fat", "skin", "skeletal_muscle",
-    "abdominal_cavity", "thoracic_cavity", "thorax_wall",
+    "body", "body_trunc", "body_extremities", "head",
+    "torso_fat", "subcutaneous_fat", "intermuscular_fat", "fat",
+    "skin", "skeletal_muscle", "muscle", "tissue_fat", "tissue_muscle", "tissue_4_types",
+    "abdominal_cavity", "thoracic_cavity", "pelvic_cavity", "thorax_wall",
+    "pericardium", "mediastinum", "lung_pleural",
     "nasal_cavity_left", "nasal_cavity_right", "lung_airways_wall",
+    "ribs_combined", "vertebrae_body", "max_anatomy", "fixed_ct_volume_dseg",
     "oblique_hyoid_plane", "digastric_plane_left", "digastric_plane_right",
 })
 
@@ -94,7 +97,9 @@ def is_excluded_non_organ_mask(name: str) -> bool:
         return True
     if ln.endswith("_plane") or "_plane_" in ln:
         return True
-    if any(bad in ln for bad in ("_temp", "helper", "dilation", "buffer", "_cavity", "chest_wall", "exclusion_zone")):
+    if ln.startswith("fixed_ct_volume_") or ln.endswith(("_postprocessed", "_subseg", "_sanitized", "_exported", "_base", "_slab", "_band", "_expanded", "_cropped", "_core", "_fused", "_raw")):
+        return True
+    if any(bad in ln for bad in ("_temp", "helper", "dilation", "buffer", "_cavity", "chest_wall", "thorax_wall", "exclusion_zone", "_base_", "ligament")):
         return True
     if ln == "temp" or ln.startswith("temp_"):
         return True
@@ -102,9 +107,9 @@ def is_excluded_non_organ_mask(name: str) -> bool:
 
 
 def is_lung_label_name(name: str) -> bool:
-    """Return True for lung structures (the ONLY non-LN anatomy allowed to override LN areas)."""
+    """Return True for lung parenchyma lobes (the ONLY non-LN anatomy allowed to override LN areas)."""
     ln = (name or "").strip().lower()
-    if not ln or "airways_wall" in ln:
+    if not ln or any(bad in ln for bad in ("airways", "trachea", "bronch", "arter", "vein", "pleural", "effusion")):
         return False
     return "lung" in ln
 
@@ -205,17 +210,17 @@ def merge_cads_structures(base_anatomy_arr: np.ndarray,
     protected = np.isin(base_anatomy_arr, ln_ids) if ln_ids else np.zeros(base_anatomy_arr.shape, dtype=bool)
     colon_or_empty = np.isin(base_anatomy_arr, colon_ids) | (base_anatomy_arr == 0)
 
-    # Collision-free ids, then register all CADS structure names
+    # Collision-free ids; register each CADS structure name only when voxels are actually painted
     id_map = resolve_cads_label_ids(labels_dict)
-    for default_id, name in CADS_STRUCTURE_MAP.items():
-        labels_dict[str(id_map[default_id])] = name
 
     def _apply(mask_voxels, default_label):
         allowed = mask_voxels & ~protected
         if default_label == SIGMOID_LABEL:
             allowed &= colon_or_empty
         if np.any(allowed):
-            out_arr[allowed] = id_map[default_label]
+            target_id = id_map[default_label]
+            out_arr[allowed] = target_id
+            labels_dict[str(target_id)] = CADS_STRUCTURE_MAP[default_label]
 
     # 1. Merge Task 556 (RT Risk Organs: spinal_canal, sigmoid, seminal_vesicle)
     if cads_556_arr is not None:
@@ -226,6 +231,11 @@ def merge_cads_structures(base_anatomy_arr: np.ndarray,
     if cads_558_arr is not None:
         for src_idx, target_label in TASK_558_MAPPING.items():
             _apply(cads_558_arr == src_idx, target_label)
+
+    # Prune any label IDs whose voxels were completely overwritten or absent
+    live_ids = {int(x) for x in np.unique(out_arr) if x > 0}
+    for k in [k for k in labels_dict if int(k) not in live_ids]:
+        del labels_dict[k]
 
     return out_arr, labels_dict
 
@@ -457,37 +467,73 @@ def filter_lacrimal_lesions(lesion_arr: np.ndarray,
 def run_cads_inference_for_ct(ct_path: str,
                               output_dir: str,
                               gpu_id: int = 0,
-                              license_type: str = "research") -> dict:
+                              license_type: str = "research",
+                              force: bool = False) -> dict:
     """
     Executes CADS inference for Task 556 and Task 558 on a single CT volume.
     Returns dictionary with paths to resulting NIfTI files:
       {'task_556': path, 'task_558': path}
     """
+    import shutil
+    import subprocess
+
     os.makedirs(output_dir, exist_ok=True)
-    cads_root = "/workspaces/MedEye3d.jl/third_party/CADS"
-    if cads_root not in sys.path:
-        sys.path.insert(0, cads_root)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    cads_root = os.path.join(repo_root, "third_party", "CADS")
+    weights_dir = os.environ.get("CADS_WEIGHTS_PATH", "/root/.cads/model_weights")
 
-    weights_dir = "/root/.cads/model_weights"
-    os.environ["CADS_WEIGHTS_PATH"] = weights_dir
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    ct_stem = os.path.basename(ct_path)
+    if ct_stem.endswith(".nii.gz"):
+        ct_stem = ct_stem[:-7]
+    elif ct_stem.endswith(".nii"):
+        ct_stem = ct_stem[:-4]
 
-    from cads.utils.libs import setup_nnunet_env, check_or_download_model_weights
-    setup_nnunet_env(license_type)
+    # Locate Python interpreter that actually has `cads` installed (/usr/bin/python3 by default)
+    cads_py = os.environ.get("CADS_PYTHON", "")
+    if not cads_py or not os.path.isfile(cads_py):
+        for cand in [sys.executable, "/usr/bin/python3", shutil.which("python3")]:
+            if cand and os.path.isfile(cand):
+                chk = subprocess.run(
+                    [cand, "-c", "import cads"],
+                    env={**os.environ, "PYTHONPATH": cads_root + ":" + os.environ.get("PYTHONPATH", "")},
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if chk.returncode == 0:
+                    cads_py = cand
+                    break
+    if not cads_py:
+        cads_py = "/usr/bin/python3"
 
+    env = os.environ.copy()
+    env["CADS_WEIGHTS_PATH"] = weights_dir
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    env["PYTHONPATH"] = cads_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    pred_script = os.path.join(cads_root, "cads", "scripts", "predict_images.py")
     results = {}
     for task_id in [556, 558]:
-        check_or_download_model_weights(task_id, license=license_type)
-        task_out = os.path.join(output_dir, f"cads_part_{task_id}.nii.gz")
-        # Run predict script
-        cmd = f"python3 {cads_root}/cads/scripts/predict_images.py -in {ct_path} -out {output_dir} -task {task_id} -license {license_type} --no-postprocessing"
-        print(f"[CADS] Running Task {task_id} inference: {cmd}")
-        ret = os.system(cmd)
-        if ret == 0 and os.path.exists(task_out):
+        task_out = os.path.join(output_dir, ct_stem, f"{ct_stem}_part_{task_id}.nii.gz")
+        if not force and os.path.isfile(task_out) and os.path.getsize(task_out) > 1024:
+            results[f"task_{task_id}"] = task_out
+            print(f"[CADS] Reusing existing Task {task_id} -> {task_out}")
+            continue
+        cmd = [
+            cads_py,
+            pred_script,
+            "-in", ct_path,
+            "-out", output_dir,
+            "-task", str(task_id),
+            "-license", license_type,
+            "--no-postprocessing",
+        ]
+        print(f"[CADS] Running Task {task_id} inference: {' '.join(cmd)}")
+        proc = subprocess.run(cmd, env=env)
+        if proc.returncode == 0 and os.path.isfile(task_out):
             results[f"task_{task_id}"] = task_out
             print(f"[CADS] Task {task_id} completed -> {task_out}")
         else:
-            print(f"[CADS] Warning: Task {task_id} exited with status {ret}")
+            print(f"[CADS] Warning: Task {task_id} exited with status {proc.returncode}")
 
     return results
 

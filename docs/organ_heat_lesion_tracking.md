@@ -141,9 +141,9 @@ sequenceDiagram
 ## 5. Preprocessing Ingestion for XNAT Cases
 
 The pipeline is fully integrated into the batch preprocessing tools:
-- [`scripts/preprocessing/preprocess_dataset.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/preprocess_dataset.jl):
+- [`scripts/preprocessing/preprocess_dataset.jl`](../scripts/preprocessing/preprocess_dataset.jl):
   - Precalculates `compute_organ_centroids` immediately following `max_anatomy` generation.
   - Automatically runs `propagate_all_timepoints!` on all downloaded clinical lesions.
-- [`scripts/xnat/xnat_preprocess_case.sh`](file:///workspaces/MedEye3d.jl/scripts/xnat/xnat_preprocess_case.sh):
+- [`scripts/xnat/xnat_preprocess_patient.sh`](../scripts/xnat/xnat_preprocess_patient.sh):
   - Ingests DICOMs from XNAT, runs registration, segmentations, and organ-heat lesion tracking in headless batch mode.
   - Prepares ready-to-open HDF5 cases for clinicians.

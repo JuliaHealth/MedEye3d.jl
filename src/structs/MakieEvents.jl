@@ -1,5 +1,5 @@
 module MakieEvents
-export ChangePlaneEvent, CompareTimePointsEvent, ShowSingleLesionEvent, ScrollZoomEvent, ScrollEvent, BrushOrSphereScrollEvent
+export ChangePlaneEvent, CompareTimePointsEvent, ShowSingleLesionEvent, ScrollZoomEvent, ScrollEvent, BrushOrSphereScrollEvent, LabelOpacityScrollEvent, PetWindowMaxScrollEvent
 export WindowingEvent, PaintValEvent, SyncLesionEvent
 export ChangeTimePointEvent, SetTimePointEvent, ToggleLesionEvent, RefreshListEvent, SetM2ReferenceEvent
 export AddAutoPetEvent, AIInferenceResultEvent, AIStatusUpdateEvent, SyncMissingEvent, GenManualEvent, HeatGDTHoldEvent
@@ -17,6 +17,7 @@ export ToggleSemanticFilterEvent
 export ToggleMRIMultimodalEvent, DeleteLesionEvent, UndoEvent
 export HeatGDTStartEvent, HeatGDTTickEvent, HeatGDTStopEvent, HeatGDTPosthocSizeEvent, ToggleMapModeEvent
 export HeatGDTDilationChangeEvent, HeatGDTSmoothingChangeEvent
+export SwitchHeatGDTEdgeModeEvent, CycleHeatGDTEdgeModeEvent
 export ZoomToFitEvent
 
 struct NextPhaseEvent end
@@ -75,6 +76,20 @@ struct BrushOrSphereScrollEvent
     window_id::Int
     coarse::Bool
     BrushOrSphereScrollEvent(d::Real, w::Int=1, coarse::Bool=false) = new(Float64(d), w, coarse)
+end
+
+struct LabelOpacityScrollEvent
+    scroll_delta::Float64
+    window_id::Int
+    coarse::Bool
+    LabelOpacityScrollEvent(d::Real, w::Int=1, coarse::Bool=false) = new(Float64(d), w, coarse)
+end
+
+struct PetWindowMaxScrollEvent
+    scroll_delta::Float64
+    window_id::Int
+    coarse::Bool
+    PetWindowMaxScrollEvent(d::Real, w::Int=1, coarse::Bool=false) = new(Float64(d), w, coarse)
 end
 
 struct WindowingEvent
@@ -251,6 +266,11 @@ end
 struct ToggleFlickerEvent end
 struct ToggleOverlayEvent end
 
+struct SwitchHeatGDTEdgeModeEvent
+    modality::Symbol  # :combined, :ct_only, or :pet_only
+end
+struct CycleHeatGDTEdgeModeEvent end
+
 # Keyboard shortcut events for edit mode and TP navigation
 struct EditModeEvent end     # E key - toggle to edit/paint mode
 struct ViewModeEvent end     # Esc key - cancel edit, return to view mode
@@ -310,6 +330,8 @@ end
 
 struct HeatGDTPosthocSizeEvent
     new_theta::Float32
+    slider_val::Union{Float64, Nothing}
+    HeatGDTPosthocSizeEvent(new_theta::Float32, slider_val::Union{Float64, Nothing}=nothing) = new(new_theta, slider_val)
 end
 
 struct HeatGDTDilationChangeEvent
@@ -318,6 +340,13 @@ end
 
 struct HeatGDTSmoothingChangeEvent
     sigma::Float32
+end
+
+struct HeatGDTSliderScrollEvent
+    kind::Symbol       # :size or :dilation
+    scroll_delta::Float64
+    coarse::Bool
+    HeatGDTSliderScrollEvent(kind::Symbol, d::Real, coarse::Bool=false) = new(kind, Float64(d), coarse)
 end
 
 struct SetLNValidationModeEvent
@@ -329,6 +358,6 @@ struct ZoomToFitEvent
     ZoomToFitEvent(window_id::Int=0) = new(window_id)
 end
 
-export SetLNValidationModeEvent, ZoomToFitEvent
+export SetLNValidationModeEvent, ZoomToFitEvent, HeatGDTSliderScrollEvent
 
 end # module MakieEvents

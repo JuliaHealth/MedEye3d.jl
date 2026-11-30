@@ -48,6 +48,7 @@ from skimage import measure
 DEFAULT_TOTAL_SEG_BIN = (
     next(
         (p for p in (
+            "/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
             "/mnt/big/project_ssd/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
             "/usr/local/bin/TotalSegmentator",
         ) if os.path.isfile(p)),

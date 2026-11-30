@@ -248,6 +248,117 @@ class TestPreprocessingInvariants(unittest.TestCase):
             batch_src = bf.read()
         self.assertNotIn('mr_lesions_dest = os.path.join(raw_dir, "NNUNET_OR_Processed_Lesions_MR.seg.nrrd")', batch_src)
 
+    def test_sync_organ_mapping_and_semantic_filter_preserves_seg_fallback(self):
+        from repair_max_anatomy_all import sync_organ_mapping_and_semantic_filter_h5
+
+        with tempfile.TemporaryDirectory() as td:
+            h5p = os.path.join(td, "test_om.h5")
+            with h5py.File(h5p, "w") as hf:
+                atl = hf.create_group("ATLAS")
+                bl = hf.create_group("BASELINE")
+                mg = hf.create_group("_meta_")
+                ma = np.zeros((4, 6, 6), dtype=np.uint16)
+                ma[1, 2, 2] = 10  # updated LN station
+                les0 = np.zeros((4, 6, 6), dtype=np.int16)
+                les0[1, 2, 2] = 1  # Lesion 1 overlaps LN station 10
+                les0[2, 3, 3] = 2  # Lesion 2 sits on background 0, but segment_names says prostate
+                atl.create_dataset("max_anatomy", data=ma)
+                bl.create_dataset("PET_Lesions_0.nii.gz", data=les0)
+                mg.create_dataset("max_anatomy_labels.json", data=json.dumps({"10": "thoracic_station_6_paraaortic"}))
+                mg.create_dataset("segment_names.json", data=json.dumps({"0": {"1": "Lesion 1", "2": "NNUNET_OR_TP_prostate_2_CT"}}))
+                mg.create_dataset("organ_mapping", data=json.dumps({"0": {"1": "thoracic_station_3p_retrotracheal_left", "2": "Prostate"}}))
+                mg.create_dataset(
+                    "semantic_filter.json",
+                    data=json.dumps({
+                        "version": "1.1",
+                        "mentioned_max_anatomy": ["thoracic_station_6_paraaortic", "prostate"],
+                        "allowed_lesion_ids_by_tp": {"0": [2]},
+                    }),
+                )
+
+            res = sync_organ_mapping_and_semantic_filter_h5(h5p, dry_run=False)
+            self.assertEqual(res, {"status": "OK", "om_changed": True, "sf_changed": True})
+            with h5py.File(h5p, "r") as hf:
+                om = json.loads(hf["_meta_/organ_mapping"][()])
+                sf = json.loads(hf["_meta_/semantic_filter.json"][()])
+            self.assertEqual(om["0"]["1"], "thoracic_station_6_paraaortic")
+            self.assertEqual(om["0"]["2"], "Prostate")
+            self.assertEqual(sf["allowed_lesion_ids_by_tp"]["0"], [1, 2])
+            # Re-running is a clean no-op
+            res2 = sync_organ_mapping_and_semantic_filter_h5(h5p, dry_run=False)
+            self.assertEqual(res2, {"status": "OK", "om_changed": False, "sf_changed": False})
+
+    def test_layer_and_sanitize_maximally_granular_hierarchy(self):
+        import SimpleITK as sitk
+        from repair_max_anatomy_all import layer_and_sanitize_ct_anatomy
+
+        with tempfile.TemporaryDirectory() as td:
+            case_dir = os.path.join(td, "Pat999")
+            raw_dir = os.path.join(case_dir, "raw")
+            seg_dir = os.path.join(raw_dir, "segmentations")
+            ln_dir = os.path.join(case_dir, "lymph_nodes")
+            os.makedirs(seg_dir)
+            os.makedirs(ln_dir)
+
+            shape = (4, 6, 6)
+
+            def write_nii(path, arr):
+                im = sitk.GetImageFromArray(arr.astype(np.uint8))
+                sitk.WriteImage(im, path)
+
+            # Coarse liver / nvseg_liver MUST be superseded when liver_segment_1..2 exist
+            m_liver = np.zeros(shape, dtype=np.uint8)
+            m_liver[0:2, 1:4, 1:4] = 1
+            write_nii(os.path.join(seg_dir, "liver.nii.gz"), m_liver)
+            write_nii(os.path.join(seg_dir, "nvseg_liver.nii.gz"), m_liver)
+
+            m_seg1 = np.zeros(shape, dtype=np.uint8)
+            m_seg1[0, 1:4, 1:3] = 1
+            write_nii(os.path.join(seg_dir, "liver_segment_1.nii.gz"), m_seg1)
+
+            m_seg2 = np.zeros(shape, dtype=np.uint8)
+            m_seg2[1, 1:4, 1:4] = 1
+            write_nii(os.path.join(seg_dir, "liver_segment_2.nii.gz"), m_seg2)
+
+            # Coarse heart vs chamber + non-organ torso_fat
+            m_heart = np.zeros(shape, dtype=np.uint8)
+            m_heart[2, 0:2, 0:2] = 1
+            write_nii(os.path.join(seg_dir, "heart.nii.gz"), m_heart)
+            m_lv = np.zeros(shape, dtype=np.uint8)
+            m_lv[2, 0:2, 0:2] = 1
+            write_nii(os.path.join(seg_dir, "heart_ventricle_left.nii.gz"), m_lv)
+            write_nii(os.path.join(seg_dir, "torso_fat.nii.gz"), np.ones(shape, dtype=np.uint8))
+
+            # lung_trachea_bronchia must NOT override LN; lung_upper_lobe_left MUST override LN
+            m_trach = np.zeros(shape, dtype=np.uint8)
+            m_trach[3, 0, 0] = 1
+            write_nii(os.path.join(seg_dir, "lung_trachea_bronchia.nii.gz"), m_trach)
+
+            m_lobe = np.zeros(shape, dtype=np.uint8)
+            m_lobe[3, 1, 1] = 1
+            write_nii(os.path.join(seg_dir, "lung_upper_lobe_left.nii.gz"), m_lobe)
+
+            m_ln = np.zeros(shape, dtype=np.uint8)
+            m_ln[3, 0:2, 0:2] = 1
+            write_nii(os.path.join(ln_dir, "thoracic_station_4r_lower_paratracheal_right.nii.gz"), m_ln)
+            write_nii(os.path.join(ln_dir, "all_lymph_nodes.nii.gz"), m_ln)
+
+            ma, labels, _, _, _, _ = layer_and_sanitize_ct_anatomy(shape, raw_dir)
+            by_name = {v: int(k) for k, v in labels.items()}
+            self.assertNotIn("liver", by_name)
+            self.assertNotIn("nvseg_liver", by_name)
+            self.assertNotIn("torso_fat", by_name)
+            self.assertIn("liver_segment_1", by_name)
+            self.assertIn("liver_segment_2", by_name)
+            self.assertIn("heart_ventricle_left", by_name)
+            self.assertNotIn("heart", by_name)
+            self.assertEqual(labels[str(int(ma[0, 1, 1]))], "liver_segment_1")
+            self.assertEqual(labels[str(int(ma[1, 1, 1]))], "liver_segment_2")
+            self.assertEqual(labels[str(int(ma[2, 0, 0]))], "heart_ventricle_left")
+            # Trachea must be overridden by LN, while lung lobe overrides LN
+            self.assertEqual(labels[str(int(ma[3, 0, 0]))], "thoracic_station_4r_lower_paratracheal_right")
+            self.assertEqual(labels[str(int(ma[3, 1, 1]))], "lung_upper_lobe_left")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

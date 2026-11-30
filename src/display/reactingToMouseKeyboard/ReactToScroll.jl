@@ -8,7 +8,7 @@ module ReactToScroll
 using GLFW, Logging
 using ..DisplayWords, ..ForDisplayStructs, ..TextureManag, ..DataStructs, ..StructsManag, ..ShadersAndVerticiesForSupervoxels, ..ShadersAndVerticiesForLine, ..MakieEvents
 
-export reactToScroll, reactToScrollZoom, reactToScrollMultiPanel!, reactToBrushOrSphereScroll
+export reactToScroll, reactToScrollZoom, reactToScrollMultiPanel!, reactToBrushOrSphereScroll, reactToLabelOpacityScroll
 export registerMouseScrollFunctions
 
 # Module-local PET/CT blend tracking for Ctrl+scroll
@@ -23,55 +23,89 @@ returns subscription in order to enable unsubscribing in the end
 window - GLFW window
 return scrollback - that holds boolean subject (observable) to which we can react by subscribing appropriate actor
 """
+function _is_heatgdt_active()::Bool
+    try
+        p = parentmodule(@__MODULE__)
+        if isdefined(p, :ReactOnMouseClickAndDrag)
+            return p.ReactOnMouseClickAndDrag._heatgdt_mode_active[]
+        end
+    catch; end
+    return false
+end
+
+function _classify_scroll_event(
+    yoff::Real,
+    window_id::Int,
+    shift_down::Bool,
+    left_ctrl_down::Bool,
+    right_ctrl_down::Bool,
+    left_alt_down::Bool,
+    right_alt_down::Bool,
+    tab_down::Bool,
+    heatgdt_active::Bool,
+    grave_down::Bool=false,
+    s_down::Bool=false
+)
+    ctrl_down = left_ctrl_down || right_ctrl_down
+    alt_down = left_alt_down || right_alt_down
+    scroll_dir = yoff > 0 ? 1.0 : (yoff < 0 ? -1.0 : 0.0)
+
+    if grave_down && !ctrl_down && !alt_down
+        return scroll_dir != 0.0 ? LabelOpacityScrollEvent(scroll_dir, window_id, shift_down) : nothing
+    elseif s_down && !ctrl_down && !alt_down
+        if scroll_dir != 0.0
+            s_scroll_used_ref[] = true
+            return PetWindowMaxScrollEvent(scroll_dir, window_id, shift_down)
+        end
+        return nothing
+    elseif tab_down && !ctrl_down && !alt_down
+        return scroll_dir != 0.0 ? BrushOrSphereScrollEvent(scroll_dir, window_id, shift_down) : nothing
+    elseif left_ctrl_down && !right_ctrl_down && !alt_down && heatgdt_active
+        return scroll_dir != 0.0 ? HeatGDTSliderScrollEvent(:size, scroll_dir, shift_down) : nothing
+    elseif left_alt_down && !right_alt_down && !ctrl_down && !shift_down && heatgdt_active
+        return scroll_dir != 0.0 ? HeatGDTSliderScrollEvent(:dilation, scroll_dir, false) : nothing
+    elseif ctrl_down && !shift_down && !alt_down
+        delta_blend = Float32(yoff > 0 ? 0.05 : -0.05)
+        if window_id == 2
+            _pet_blend_ref_w2[] = clamp(_pet_blend_ref_w2[] + delta_blend, 0.0f0, 1.0f0)
+            return PetBlendEvent(_pet_blend_ref_w2[], 2)
+        else
+            _pet_blend_ref_w1[] = clamp(_pet_blend_ref_w1[] + delta_blend, 0.0f0, 1.0f0)
+            return PetBlendEvent(_pet_blend_ref_w1[], 1)
+        end
+    elseif shift_down || alt_down
+        return ScrollZoomEvent(Float64(yoff), window_id)
+    else
+        scroll_delta = yoff > 0 ? 1 : (yoff < 0 ? -1 : 0)
+        return scroll_delta != 0 ? ScrollEvent(scroll_delta, window_id) : nothing
+    end
+end
+
 function registerMouseScrollFunctions(window::GLFW.Window, mainChannel::Base.Channel{Any}, window_id::Int=1)
     GLFW.SetScrollCallback(window, (a, xoff, yoff) -> begin
-        
+        if isready(mainChannel) && length(mainChannel.data) >= 950
+            return # Anti-deadlock drop
+        end
+
         # Check modifier keys using GLFW directly with key-callback fallback
         shift_down = (GLFW.GetKey(window, GLFW.KEY_LEFT_SHIFT) == GLFW.PRESS ||
                       GLFW.GetKey(window, GLFW.KEY_RIGHT_SHIFT) == GLFW.PRESS ||
                       is_shift_down_ref[])
-        ctrl_down = GLFW.GetKey(window, GLFW.KEY_LEFT_CONTROL) == GLFW.PRESS || GLFW.GetKey(window, GLFW.KEY_RIGHT_CONTROL) == GLFW.PRESS
-        alt_down = GLFW.GetKey(window, GLFW.KEY_LEFT_ALT) == GLFW.PRESS || GLFW.GetKey(window, GLFW.KEY_RIGHT_ALT) == GLFW.PRESS
+        left_ctrl_down = (GLFW.GetKey(window, GLFW.KEY_LEFT_CONTROL) == GLFW.PRESS || is_left_ctrl_down_ref[])
+        right_ctrl_down = GLFW.GetKey(window, GLFW.KEY_RIGHT_CONTROL) == GLFW.PRESS
+        left_alt_down = (GLFW.GetKey(window, GLFW.KEY_LEFT_ALT) == GLFW.PRESS || is_left_alt_down_ref[])
+        right_alt_down = GLFW.GetKey(window, GLFW.KEY_RIGHT_ALT) == GLFW.PRESS
         tab_down = (GLFW.GetKey(window, GLFW.KEY_TAB) == GLFW.PRESS || is_tab_down_ref[])
-        
-        if tab_down && !ctrl_down && !alt_down
-            # Tab+scroll: adjust SUV sphere radius in Measurement mode or paint/eraser brush size in Segmentation mode
-            if isready(mainChannel) && length(mainChannel.data) >= 950
-                return
-            end
-            scroll_dir = yoff > 0 ? 1.0 : (yoff < 0 ? -1.0 : 0.0)
-            if scroll_dir != 0.0
-                put!(mainChannel, BrushOrSphereScrollEvent(scroll_dir, window_id, shift_down))
-            end
-        elseif ctrl_down && !shift_down && !alt_down
-            # Ctrl+scroll: adjust PET/CT blend (±0.05 per tick)
-            delta_blend = Float32(yoff > 0 ? 0.05 : -0.05)
-            
-            if isready(mainChannel) && length(mainChannel.data) >= 950
-                return # Anti-deadlock drop
-            end
-            
-            if window_id == 2
-                _pet_blend_ref_w2[] = clamp(_pet_blend_ref_w2[] + delta_blend, 0.0f0, 1.0f0)
-                put!(mainChannel, PetBlendEvent(_pet_blend_ref_w2[], 2))
-            else
-                _pet_blend_ref_w1[] = clamp(_pet_blend_ref_w1[] + delta_blend, 0.0f0, 1.0f0)
-                put!(mainChannel, PetBlendEvent(_pet_blend_ref_w1[], 1))
-            end
-        elseif shift_down || alt_down
-            if isready(mainChannel) && length(mainChannel.data) >= 950
-                return # Anti-deadlock drop
-            end
-            put!(mainChannel, ScrollZoomEvent(Float64(yoff), window_id))
-        else
-            if isready(mainChannel) && length(mainChannel.data) >= 950
-                return # Anti-deadlock drop
-            end
-            scroll_delta = yoff > 0 ? 1 : (yoff < 0 ? -1 : 0)
-            if scroll_delta != 0
-                put!(mainChannel, ScrollEvent(scroll_delta, window_id))
-            end
-        end
+        grave_down = (GLFW.GetKey(window, GLFW.KEY_GRAVE_ACCENT) == GLFW.PRESS || is_grave_down_ref[])
+        s_down = (GLFW.GetKey(window, GLFW.KEY_S) == GLFW.PRESS || is_s_down_ref[])
+
+        ev = _classify_scroll_event(
+            yoff, window_id, shift_down,
+            left_ctrl_down, right_ctrl_down,
+            left_alt_down, right_alt_down,
+            tab_down, _is_heatgdt_active(), grave_down, s_down
+        )
+        ev !== nothing && put!(mainChannel, ev)
     end)
 end #registerMouseScrollFunctions
 
@@ -150,6 +184,114 @@ function reactToBrushOrSphereScroll(data::BrushOrSphereScrollEvent, mainStates::
         return new_w
     end
     return nothing
+end
+
+"""
+    reactToLabelOpacityScroll(data::LabelOpacityScrollEvent, mainStates::Vector{StateDataFields})
+
+Handles `` ` + Scroll `` (and `` ` + Shift + Scroll `` for coarse steps):
+adjusts discrete segmentation / overlay `maskContribution` in `[0.0, 1.0]` (`±0.05` fine, `±0.15` coarse)
+and syncs the Label Opacity GUI slider and persisted `display_cfg`.
+"""
+function reactToLabelOpacityScroll(data::LabelOpacityScrollEvent, mainStates::Vector{StateDataFields})
+    MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+    is_ln = isdefined(MEH, :lymph_node_validation_mode) && MEH.lymph_node_validation_mode[]
+    pref_name = is_ln ? "Anatomy" : "Mask"
+    cur_opac = 0.5f0
+    found = false
+    n_st = length(mainStates)
+    panel_order = data.window_id == 2 && n_st >= 6 ? vcat(6:n_st, 1:min(5, n_st)) : collect(1:n_st)
+    # Prefer primary segmentation / anatomy spec so auxiliary overlays do not skew current opacity
+    for idx in panel_order
+        obj = mainStates[idx].mainForDisplayObjects
+        obj === nothing && continue
+        for tex in obj.listOfTextSpecifications
+            if tex.name == pref_name || (!is_ln && tex.name == "segmentation")
+                cur_opac = Float32(tex.maskContribution)
+                found = true
+                break
+            end
+        end
+        found && break
+    end
+    if !found
+        for idx in panel_order
+            obj = mainStates[idx].mainForDisplayObjects
+            obj === nothing && continue
+            for tex in obj.listOfTextSpecifications
+                if tex.isMultiDiscreteMask || (!tex.isMainImage && !tex.isNuclearMask)
+                    cur_opac = Float32(tex.maskContribution)
+                    found = true
+                    break
+                end
+            end
+            found && break
+        end
+    end
+    if !found
+        try
+            LMW = MEH._get_lmw()
+            if LMW !== nothing
+                obs_dict = getfield(LMW, :_lmw_observables)
+                if haskey(obs_dict, :slider_label_opacity)
+                    cur_opac = Float32(obs_dict[:slider_label_opacity].value[])
+                end
+            end
+        catch; end
+    end
+    step_f = Float32((data.scroll_delta > 0 ? 1.0 : -1.0) * (data.coarse ? 0.15 : 0.05))
+    new_opac = clamp(round(cur_opac + step_f; digits=2), 0.0f0, 1.0f0)
+    return MEH.reactToLabelOpacity(MakieEvents.LabelOpacityEvent(new_opac), mainStates)
+end
+
+"""
+    reactToPetWindowMaxScroll(data::PetWindowMaxScrollEvent, mainStates::Vector{StateDataFields})
+
+Handles `` S + Scroll `` (and `` S + Shift + Scroll `` for coarse steps):
+adjusts the upper bound (top value) of the PET SUV window (`[0.2, 100.0]`, keeping at least `+0.1` above
+the lower bound; `±1.0` fine, `±5.0` coarse) across displayed panels, syncs the PET windowing GUI slider
+and textboxes, and persists the windowing state.
+"""
+function reactToPetWindowMaxScroll(data::PetWindowMaxScrollEvent, mainStates::Vector{StateDataFields})
+    MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+    cur_win = get(MEH.current_windowing, "PET", MEH.DEFAULT_WINDOWING["PET"])
+    cur_min = length(cur_win) >= 1 ? Float32(cur_win[1]) : 0.1f0
+    cur_max = length(cur_win) >= 2 ? Float32(cur_win[2]) : 10.0f0
+
+    n_st = length(mainStates)
+    panel_order = data.window_id == 2 && n_st >= 6 ? vcat(6:n_st, 1:min(5, n_st)) : collect(1:n_st)
+    found_tex = false
+    for idx in panel_order
+        obj = mainStates[idx].mainForDisplayObjects
+        obj === nothing && continue
+        for tex in obj.listOfTextSpecifications
+            tex_name_up = uppercase(strip(tex.name))
+            tex_study_up = uppercase(strip(tex.studyType))
+            if tex_name_up == "PET" || tex_study_up == "PET"
+                if length(tex.minAndMaxValue) >= 2
+                    cur_min = Float32(tex.minAndMaxValue[1])
+                    cur_max = Float32(tex.minAndMaxValue[2])
+                    found_tex = true
+                    break
+                end
+            end
+        end
+        found_tex && break
+    end
+
+    step_suv = Float32((data.scroll_delta > 0 ? 1.0 : -1.0) * (data.coarse ? 5.0 : 1.0))
+    min_allowed_max = clamp(round(cur_min + 0.1f0; digits=1), 0.2f0, 100.0f0)
+    new_max = clamp(round(cur_max + step_suv; digits=1), min_allowed_max, 100.0f0)
+
+    MEH.reactToWindowing(MakieEvents.WindowingEvent("PET", cur_min, new_max), mainStates)
+    try
+        LMW = MEH._get_lmw()
+        if LMW !== nothing
+            obs_dict = getfield(LMW, :_lmw_observables)
+            haskey(obs_dict, :sync_windowing_gui) && obs_dict[:sync_windowing_gui]("PET", cur_min, new_max)
+        end
+    catch; end
+    return new_max
 end
 
 """

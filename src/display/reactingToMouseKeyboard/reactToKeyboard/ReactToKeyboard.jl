@@ -13,8 +13,53 @@ using ..MakieEvents
 export reactToKeyInput, reactToKeyboard, registerKeyboardFunctions, processKeysInfo, register_keyboard_channel!
 
 const keyboard_channel_ref = Ref{Union{Nothing, Base.Channel{Any}}}(nothing)
+const keyboard_window_ref = Ref{Any}(nothing)
 const is_ctrl_down_ref = Ref(false)
 const is_alt_down_ref = Ref(false)
+
+function _clear_legacy_modifiers!(st::StateDataFields)
+    st.fieldKeyboardStruct.isCtrlPressed = false
+    st.fieldKeyboardStruct.isShiftPressed = false
+    st.fieldKeyboardStruct.isAltPressed = false
+    st.fieldKeyboardStruct.isSpacePressed = false
+    st.fieldKeyboardStruct.isTAbPressed = false
+    st.fieldKeyboardStruct.isEnterPressed = false
+    st.fieldKeyboardStruct.isF1Pressed = false
+    st.fieldKeyboardStruct.isF2Pressed = false
+    st.fieldKeyboardStruct.isF3Pressed = false
+    st.fieldKeyboardStruct.isF4Pressed = false
+    st.fieldKeyboardStruct.isF5Pressed = false
+    st.fieldKeyboardStruct.isF6Pressed = false
+    st.fieldKeyboardStruct.isF7Pressed = false
+    st.fieldKeyboardStruct.isF8Pressed = false
+    st.fieldKeyboardStruct.isF9Pressed = false
+    st.fieldKeyboardStruct.isZPressed = false
+    st.fieldKeyboardStruct.isFPressed = false
+    st.fieldKeyboardStruct.isSPressed = false
+    st.fieldKeyboardStruct.isCPressed = false
+    st.fieldKeyboardStruct.isPlusPressed = false
+    st.fieldKeyboardStruct.isMinusPressed = false
+    st.fieldKeyboardStruct.isLeftBracketPressed = false
+    st.fieldKeyboardStruct.isRightBracketPressed = false
+end
+
+function _clear_legacy_modifiers!(states::Vector{StateDataFields})
+    for st in states
+        _clear_legacy_modifiers!(st)
+    end
+end
+
+function _reset_all_modifier_refs!()
+    is_shift_down_ref[] = false
+    is_ctrl_down_ref[] = false
+    is_left_ctrl_down_ref[] = false
+    is_alt_down_ref[] = false
+    is_left_alt_down_ref[] = false
+    is_tab_down_ref[] = false
+    is_grave_down_ref[] = false
+    is_s_down_ref[] = false
+    s_scroll_used_ref[] = false
+end
 
 function register_keyboard_channel!(ch::Base.Channel{Any})
     keyboard_channel_ref[] = ch
@@ -114,15 +159,52 @@ window - GLFW window with Visualization
 """
 function registerKeyboardFunctions(window::GLFW.Window, mainChannel::Base.Channel{Any})
     keyboard_channel_ref[] = mainChannel
+    keyboard_window_ref[] = window
+    GLFW.SetWindowFocusCallback(window, (_, focused) -> begin
+        if !Bool(focused)
+            _reset_all_modifier_refs!()
+        end
+    end)
     GLFW.SetKeyCallback(window, (_, key, scancode, action, mods) -> begin
         if key == GLFW.KEY_LEFT_SHIFT || key == GLFW.KEY_RIGHT_SHIFT
             is_shift_down_ref[] = (action != GLFW.RELEASE)
-        end
-        if key == GLFW.KEY_LEFT_CONTROL || key == GLFW.KEY_RIGHT_CONTROL
+        elseif key == GLFW.KEY_LEFT_CONTROL || key == GLFW.KEY_RIGHT_CONTROL
             is_ctrl_down_ref[] = (action != GLFW.RELEASE)
-        end
-        if key == GLFW.KEY_TAB
+            if key == GLFW.KEY_LEFT_CONTROL
+                is_left_ctrl_down_ref[] = (action != GLFW.RELEASE)
+            end
+        elseif key == GLFW.KEY_LEFT_ALT || key == GLFW.KEY_RIGHT_ALT
+            is_alt_down_ref[] = (action != GLFW.RELEASE)
+            if key == GLFW.KEY_LEFT_ALT
+                is_left_alt_down_ref[] = (action != GLFW.RELEASE)
+            end
+        elseif key == GLFW.KEY_TAB
             is_tab_down_ref[] = (action != GLFW.RELEASE)
+        elseif key == GLFW.KEY_GRAVE_ACCENT
+            is_grave_down_ref[] = (action != GLFW.RELEASE)
+        elseif key == GLFW.KEY_S
+            if action == GLFW.PRESS
+                if !is_s_down_ref[]
+                    s_scroll_used_ref[] = false
+                end
+                is_s_down_ref[] = true
+            elseif action == GLFW.RELEASE
+                is_s_down_ref[] = false
+            else
+                is_s_down_ref[] = true
+            end
+        else
+            # Reconcile modifier refs against actual GLFW event mods on non-modifier keys
+            # so focus-loss missed releases can never leave Ctrl/Alt/Shift latched true.
+            is_ctrl_down_ref[] = (Int32(mods) & Int32(0x0002)) != 0
+            if !is_ctrl_down_ref[]
+                is_left_ctrl_down_ref[] = false
+            end
+            is_alt_down_ref[] = (Int32(mods) & Int32(0x0004)) != 0
+            if !is_alt_down_ref[]
+                is_left_alt_down_ref[] = false
+            end
+            is_shift_down_ref[] = (Int32(mods) & Int32(0x0001)) != 0
         end
         keyInputInstance = KeyInputFields(scancode=Int32(key), action=action, mods=Int32(mods))
         put!(mainChannel, keyInputInstance)
@@ -172,6 +254,27 @@ function reactToKeyboard(keyInfo::KeyboardStruct, mainState::StateDataFields)
 end#reactToKeyboard
 
 
+function _trigger_open_prior_report()
+    try
+        top = parentmodule(@__MODULE__)
+        if isdefined(top, :LesionMetadataWindow)
+            lmw_obs = getfield(top.LesionMetadataWindow, :_lmw_observables)
+            if haskey(lmw_obs, :obs_open_prior_report)
+                obs = lmw_obs[:obs_open_prior_report]
+                obs[] = obs[] + 1
+                return true
+            end
+        end
+        if isdefined(top, :PriorReportWindow)
+            top.PriorReportWindow.open_prior_report_window(; lang="EN")
+            return true
+        end
+    catch e
+        @warn "[PRIOR-REPORT] Shortcut failed: $e"
+    end
+    return false
+end
+
 """
 Function reactToKeyInput, handled keyboardStruct modification with the keyInput data
 passed through the channel
@@ -194,6 +297,9 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
         scCode = ""
         if keyInputInfo.scancode == Int32(GLFW.KEY_RIGHT_CONTROL) || keyInputInfo.scancode == Int32(GLFW.KEY_LEFT_CONTROL)
             is_ctrl_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
+            if keyInputInfo.scancode == Int32(GLFW.KEY_LEFT_CONTROL)
+                is_left_ctrl_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
+            end
             scCode = "ctrl"
 
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_LEFT_SHIFT) || keyInputInfo.scancode == Int32(GLFW.KEY_RIGHT_SHIFT)
@@ -201,6 +307,9 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
 
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_RIGHT_ALT) || keyInputInfo.scancode == Int32(GLFW.KEY_LEFT_ALT)
             is_alt_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
+            if keyInputInfo.scancode == Int32(GLFW.KEY_LEFT_ALT)
+                is_left_alt_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
+            end
             scCode = "alt"
 
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_SPACE)
@@ -209,6 +318,10 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_TAB)
             is_tab_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
             scCode = "tab"
+
+        elseif keyInputInfo.scancode == Int32(GLFW.KEY_GRAVE_ACCENT)
+            is_grave_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
+            scCode = "grave"
 
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_ENTER)
             scCode = "enter"
@@ -320,10 +433,23 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             scCode = "o"
 
 
+        # S - Tap toggles sync scroll (on release if not scrolled); Hold + Scroll adjusts PET window max SUV
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_S)
             if keyInputInfo.action == GLFW.PRESS
-                ch = _get_event_channel()
-                ch !== nothing && put!(ch, MakieEvents.ToggleSyncScrollEvent())
+                if !is_s_down_ref[]
+                    s_scroll_used_ref[] = false
+                end
+                is_s_down_ref[] = true
+            elseif keyInputInfo.action == GLFW.REPEAT
+                is_s_down_ref[] = true
+            elseif keyInputInfo.action == GLFW.RELEASE
+                was_scroll_used = s_scroll_used_ref[]
+                s_scroll_used_ref[] = false
+                is_s_down_ref[] = false
+                if !was_scroll_used
+                    ch = _get_event_channel()
+                    ch !== nothing && put!(ch, MakieEvents.ToggleSyncScrollEvent())
+                end
             end
             return
 
@@ -377,15 +503,26 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             return
 
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_R)
-            if keyInputInfo.action == GLFW.PRESS && _is_lesion_review()
-                ch = _get_event_channel()
-                if ch !== nothing
-                    if is_shift_down_ref[]
-                        put!(ch, MakieEvents.FlagRegistrationEvent())
-                    else
-                        put!(ch, MakieEvents.RejectLesionEvent())
+            _ctrl_r = is_ctrl_down_ref[] || ((keyInputInfo.mods & Int32(0x0002)) != 0)
+            if keyInputInfo.action == GLFW.PRESS
+                if _ctrl_r
+                    _trigger_open_prior_report()
+                elseif _is_lesion_review()
+                    ch = _get_event_channel()
+                    if ch !== nothing
+                        if is_shift_down_ref[]
+                            put!(ch, MakieEvents.FlagRegistrationEvent())
+                        else
+                            put!(ch, MakieEvents.RejectLesionEvent())
+                        end
                     end
                 end
+            end
+            return
+
+        elseif keyInputInfo.scancode == Int32(GLFW.KEY_F10)
+            if keyInputInfo.action == GLFW.PRESS
+                _trigger_open_prior_report()
             end
             return
 
@@ -396,11 +533,14 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             end
             return
 
-        # B - Toggle max anatomy overlay
+        # B - Toggle max anatomy overlay (Shift+B = Heat-GDT Edge: Both)
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_B)
             if keyInputInfo.action == GLFW.PRESS
                 ch = _get_event_channel()
-                ch !== nothing && put!(ch, MakieEvents.ToggleAnatomyEvent())
+                if ch !== nothing
+                    _shift_down = is_shift_down_ref[] || ((keyInputInfo.mods & Int32(0x0001)) != 0)
+                    put!(ch, _shift_down ? MakieEvents.SwitchHeatGDTEdgeModeEvent(:combined) : MakieEvents.ToggleAnatomyEvent())
+                end
             end
             return
 
@@ -452,12 +592,13 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             end
             return
 
-        # P hold - Show only PET/SPECT (hide all other textures)
+        # P hold - Show only PET/SPECT (Shift+P = Heat-GDT Edge: PET Only)
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_P)
             ch = _get_event_channel()
             if ch !== nothing
+                _shift_down = is_shift_down_ref[] || ((keyInputInfo.mods & Int32(0x0001)) != 0)
                 if keyInputInfo.action == GLFW.PRESS
-                    put!(ch, MakieEvents.ShowOnlyPETEvent(true))
+                    put!(ch, _shift_down ? MakieEvents.SwitchHeatGDTEdgeModeEvent(:pet_only) : MakieEvents.ShowOnlyPETEvent(true))
                 elseif keyInputInfo.action == GLFW.RELEASE
                     put!(ch, MakieEvents.ShowOnlyPETEvent(false))
                 end
@@ -482,12 +623,13 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             end
             return
 
-        # T hold - Show only CT (hide all other textures)
+        # T hold - Show only CT (Shift+T = Heat-GDT Edge: CT Only)
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_T)
             ch = _get_event_channel()
             if ch !== nothing
+                _shift_down = is_shift_down_ref[] || ((keyInputInfo.mods & Int32(0x0001)) != 0)
                 if keyInputInfo.action == GLFW.PRESS
-                    put!(ch, MakieEvents.ShowOnlyCTEvent(true))
+                    put!(ch, _shift_down ? MakieEvents.SwitchHeatGDTEdgeModeEvent(:ct_only) : MakieEvents.ShowOnlyCTEvent(true))
                 elseif keyInputInfo.action == GLFW.RELEASE
                     put!(ch, MakieEvents.ShowOnlyCTEvent(false))
                 end
@@ -616,14 +758,16 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
         # E - toggle edit/paint mode (same action as Paint button in GUI)
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_E)
             if keyInputInfo.action == GLFW.PRESS
+                _clear_legacy_modifiers!(mainStates)
                 ch = _get_event_channel()
                 ch !== nothing && put!(ch, MakieEvents.EditModeEvent())
             end
             return
 
-        # Esc - cancel edit mode, return to view (same as View button in GUI)
+        # Esc - cancel edit mode (paint/erase/Heat-GDT/move), return to view (same as View button in GUI)
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_ESCAPE)
             if keyInputInfo.action == GLFW.PRESS
+                _clear_legacy_modifiers!(mainStates)
                 ch = _get_event_channel()
                 ch !== nothing && put!(ch, MakieEvents.ViewModeEvent())
             end
@@ -677,11 +821,14 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             end
             return
 
-        # G - Toggle Heat-GDT segmentation mode
+        # G - Toggle Heat-GDT segmentation mode (Shift+G = Cycle Heat-GDT Edge: Both -> CT -> PET)
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_G)
             if keyInputInfo.action == GLFW.PRESS
                 ch = _get_event_channel()
-                ch !== nothing && put!(ch, MakieEvents.ToggleHeatGDTModeEvent())
+                if ch !== nothing
+                    _shift_down = is_shift_down_ref[] || ((keyInputInfo.mods & Int32(0x0001)) != 0)
+                    put!(ch, _shift_down ? MakieEvents.CycleHeatGDTEdgeModeEvent() : MakieEvents.ToggleHeatGDTModeEvent())
+                end
             end
             return
         # W - One-Shot Heat-GDT Wand Mode
@@ -725,6 +872,8 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
         push!(mainState.fieldKeyboardStruct.lastKeysPressed, scCode)
     end
     reactToKeyboard(mainState.fieldKeyboardStruct, mainState)
+    # Prevent legacy release-latched flags (especially isCtrlPressed) from sticking true after chord dispatch
+    _clear_legacy_modifiers!(mainStates)
 end
 
 

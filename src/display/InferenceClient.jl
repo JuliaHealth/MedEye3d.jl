@@ -904,7 +904,8 @@ function run_heatgdt(ct_vol::Array{Float32,3}, pet_vol::Array{Float32,3},
                      points_vol::Array{Float32,3}, cx::Int, cy::Int, cz::Int;
                      K::Int=200, dt::Float32=0.16f0, theta::Float32=0.001044f0, tau::Float32=0.0001f0,
                      spacing::NTuple{3,Real}=(1.0, 1.0, 1.0), s_boost::Float32=1.0f0,
-                     edge_params::Union{Nothing, NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=nothing)
+                     edge_params::Union{Nothing, NTuple{4, Real}, NTuple{10, Real}, NTuple{12, Real}, AbstractVector{<:Real}}=nothing,
+                     raw_heat_out::Union{Nothing, Base.RefValue}=nothing)
     
     # Extract 64³ diffusivity patch
     D_patch = if _heatgdt_diffusivity[] !== nothing
@@ -1098,6 +1099,10 @@ function run_heatgdt(ct_vol::Array{Float32,3}, pet_vol::Array{Float32,3},
         end
         
         # Extract mask via sigmoid thresholding
+        if raw_heat_out !== nothing
+            u_cpu = use_gpu ? Array(u[:, :, :, 1]) : copy(u[:, :, :, 1])
+            raw_heat_out[] = u_cpu
+        end
         mask_field = 1.0f0 ./ (1.0f0 .+ exp.(-(u .- theta) ./ tau))
         
         # Move to CPU and binarize

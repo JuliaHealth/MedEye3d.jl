@@ -146,6 +146,8 @@ def _get_mri_bones_and_prostate(raw_dir: str, gpu_id: int = 1, allow_totalseg: b
         if t2_path and os.path.isfile(t2_path):
             ts_bin = next(
                 (p for p in (
+                    os.path.join(os.environ.get("LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules"), "for_joanna/.local/conda/envs/seg/bin/TotalSegmentator"),
+                    "/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                     "/mnt/big/project_ssd/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                     "/usr/local/bin/TotalSegmentator",
                 ) if os.path.isfile(p)),
@@ -207,6 +209,8 @@ def _get_mri_bones_and_prostate(raw_dir: str, gpu_id: int = 1, allow_totalseg: b
             if not os.path.isfile(ts_t1_path):
                 ts_bin = next(
                     (p for p in (
+                        os.path.join(os.environ.get("LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules"), "for_joanna/.local/conda/envs/seg/bin/TotalSegmentator"),
+                        "/mnt/big/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                         "/mnt/big/project_ssd/project_ssd/lymph_node_rules/for_joanna/.local/conda/envs/seg/bin/TotalSegmentator",
                         "/usr/local/bin/TotalSegmentator",
                     ) if os.path.isfile(p)),

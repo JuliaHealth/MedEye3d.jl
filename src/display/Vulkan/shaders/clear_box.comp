@@ -1,0 +1,30 @@
+#version 450
+// clear_box.comp — Fast GPU bounding-box clear for heat & mask 3D storage images.
+// Clears only the small active box (e.g. ~64^3 = ~1 MB) instead of full 512x512x284 volumes (~1.2 GB).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(set = 0, binding = 0, r32f) uniform writeonly image3D img_u_ping;
+layout(set = 0, binding = 1, r32f) uniform writeonly image3D img_u_pong;
+layout(set = 0, binding = 2, r32f) uniform writeonly image3D img_mask_raw;
+layout(set = 0, binding = 3, r32f) uniform writeonly image3D img_mask;
+
+layout(push_constant) uniform PushConstants {
+    ivec4 box_min; // xyz = 0-indexed inclusive min voxel
+    ivec4 box_max; // xyz = 0-indexed inclusive max voxel, w = clear_masks (1 = also clear mask_raw/mask)
+} pc;
+
+void main() {
+    ivec3 pos = pc.box_min.xyz + ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThan(pos, pc.box_max.xyz))) return;
+    ivec3 dims = imageSize(img_u_ping);
+    if (any(lessThan(pos, ivec3(0))) || any(greaterThanEqual(pos, dims))) return;
+
+    vec4 zero_v = vec4(0.0);
+    imageStore(img_u_ping, pos, zero_v);
+    imageStore(img_u_pong, pos, zero_v);
+    if (pc.box_max.w != 0) {
+        imageStore(img_mask_raw, pos, zero_v);
+        imageStore(img_mask, pos, zero_v);
+    }
+}

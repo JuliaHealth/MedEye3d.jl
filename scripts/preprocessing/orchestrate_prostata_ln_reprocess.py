@@ -30,22 +30,37 @@ import threading
 from pathlib import Path
 
 # Paths
-BASE_DIR = "/mnt/big/project_ssd/project_ssd/MedEye3d.jl"
-CASES_DIR = os.path.join(BASE_DIR, "data/cases/Prostata_bimodal")
-LN_RULES_DIR = "/mnt/big/project_ssd/project_ssd/lymph_node_rules"
-JULIA_PROJECT = os.path.join(LN_RULES_DIR, "src/julia_gpu")
-JULIA_SCRIPT = os.path.join(JULIA_PROJECT, "main/batch_rerun_prostata_ln.jl")
-SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts/preprocessing")
-SCRATCH_DIR = "/home/jm/.gemini/antigravity-cli/brain/c1ae0a4c-1bb7-4b4f-9433-0a638b84f621/scratch"
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+CASES_DIR = os.path.join(BASE_DIR, "data", "cases", "Prostata_bimodal")
+LN_RULES_DIR = os.environ.get("LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules")
+SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts", "preprocessing")
+JULIA_PROJECT = os.path.join(SCRIPTS_DIR, "ln_julia_env")
+JULIA_SCRIPT = os.path.join(SCRIPTS_DIR, "run_lymph_node_rules.jl")
+SEG_PYTHON = os.environ.get(
+    "LN_SEG_PYTHON",
+    os.path.join(LN_RULES_DIR, "for_joanna", ".local", "conda", "envs", "seg", "bin", "python"),
+)
 
 # Master progress file
 MASTER_PROGRESS_FILE = os.path.join(CASES_DIR, "reprocess_ln_progress.json")
 
 # Import packaging & repair tools
-sys.path.insert(0, SCRATCH_DIR)
 sys.path.insert(0, SCRIPTS_DIR)
-from pack_and_mrb_single import process_case as pack_case_mrb
 from repair_max_anatomy_all import repair_case as repair_case_h5
+
+
+def pack_case_mrb(pat: str) -> bool:
+    """Pack canonical lymph node NIfTIs for `pat` using lymph_node_rules/scripts/pack_lymph_nodes_nifti.py."""
+    case_dir = os.path.join(CASES_DIR, pat)
+    raw_dir = os.path.join(case_dir, "raw")
+    ln_out_dir = os.path.join(case_dir, "lymph_nodes")
+    pack_py = os.path.join(LN_RULES_DIR, "scripts", "pack_lymph_nodes_nifti.py")
+    if not os.path.isfile(pack_py):
+        print(f"Missing pack_lymph_nodes_nifti.py at {pack_py}")
+        return False
+    py_bin = SEG_PYTHON if os.path.isfile(SEG_PYTHON) else sys.executable
+    res = subprocess.run([py_bin, pack_py, raw_dir, ln_out_dir])
+    return res.returncode == 0 and os.path.isfile(os.path.join(ln_out_dir, "all_lymph_nodes.nii.gz"))
 
 
 def get_candidate_cases():

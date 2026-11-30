@@ -233,8 +233,8 @@ function open_xnat_login_window(; on_success=nothing, on_close=nothing)
         end
         url = get_str(tb_url)
         (isempty(url) || occursin("bmia.nl", url)) && (url = XnatAuth.DEFAULT_XNAT_SERVER)
-        alias = replace(get_str(tb_alias), r"[\r\n\t ]+" => "")
-        secret = replace(get_str(tb_secret), r"[\r\n\t ]+" => "")
+        alias = replace(get_str(tb_alias), r"[\"'`\r\n\t ]+" => "")
+        secret = replace(get_str(tb_secret), r"[\"'`\r\n\t ]+" => "")
         user = get_str(tb_user)
         pass = get_str(tb_pass)
 
@@ -277,9 +277,35 @@ function open_xnat_login_window(; on_success=nothing, on_close=nothing)
                             try cb(new_creds; offline=false) catch e; @error "Login callback error: $e"; end
                         end
                         close_xnat_login_window()
+                    elseif !isempty(user) && !isempty(pass) && pass != "offline" && pass != "lu"
+                        # If user also supplied username & password, fall back to issuing a fresh token
+                        println("[LOGIN] Alias/Secret validation failed ($val_msg); falling back to Username/Password..."); flush(stdout)
+                        login_status_obs[] = "Token invalid; trying Username & Password..."
+                        login_status_color[] = RGBf(0.40, 0.80, 1.00)
+                        tok_creds, tok_msg = try
+                            XnatAuth.issue_token_from_userpass(url, user, pass)
+                        catch e
+                            (nothing, "Connection error: $e")
+                        end
+                        println("[LOGIN] Fallback issue token response: $(tok_creds !== nothing ? "SUCCESS" : "FAILED") ($tok_msg)"); flush(stdout)
+                        if tok_creds !== nothing
+                            XnatAuth.save_cached_credentials(tok_creds)
+                            login_status_obs[] = "Success! Issued token for '$(tok_creds.username)'"
+                            login_status_color[] = RGBf(0.40, 0.90, 0.40)
+                            cb = on_login_success[]
+                            if cb !== nothing
+                                try cb(tok_creds; offline=false) catch e; @error "Login callback error: $e"; end
+                            end
+                            close_xnat_login_window()
+                        else
+                            login_status_color[] = RGBf(1.00, 0.30, 0.30)
+                            login_status_obs[] = !isempty(tok_msg) ? tok_msg : "Authentication failed with provided credentials"
+                        end
                     else
                         login_status_color[] = RGBf(1.00, 0.30, 0.30)
-                        if occursin("Connection", val_msg) || occursin("502", val_msg) || occursin("503", val_msg)
+                        if occursin("401", val_msg) || occursin("locked", lowercase(val_msg)) || occursin("maximum number", lowercase(val_msg))
+                            login_status_obs[] = !isempty(val_msg) ? val_msg : "Invalid/expired token, max XNAT sessions open, or account locked (HTTP 401)"
+                        elseif occursin("Connection", val_msg) || occursin("502", val_msg) || occursin("503", val_msg)
                             login_status_obs[] = "XNAT in maintenance or unreachable. You can Work Offline."
                         else
                             login_status_obs[] = !isempty(val_msg) ? val_msg : "Invalid Alias/Secret token for $url"
@@ -370,8 +396,12 @@ function open_xnat_login_window(; on_success=nothing, on_close=nothing)
             _execute_login()
         end
     end
-    on(tb_secret.stored_string) do _; _execute_login(); end
-    on(tb_alias.stored_string)  do _; _execute_login(); end
+    on(tb_secret.stored_string) do _;
+        !isempty(strip(string(tb_alias.displayed_string[]))) && _execute_login()
+    end
+    on(tb_alias.stored_string)  do _;
+        !isempty(strip(string(tb_secret.displayed_string[]))) && _execute_login()
+    end
 
     # Escape key dismisses window
     on(events(fig).keyboardbutton) do event

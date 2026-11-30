@@ -70,6 +70,7 @@ function main()
         AIInference.run_skellytour_segmentation(baseline_ct_path, skelly_out_dir)
         
         out_files = filter(x -> endswith(x, ".nii.gz"), readdir(skelly_out_dir))
+        sort!(out_files; by=x -> (occursin("subseg", lowercase(x)) ? 0 : 1, x))
         if !isempty(out_files)
             mv(joinpath(skelly_out_dir, out_files[1]), skelly_path, force=true)
             println("Moved Skellytour output to $skelly_path")
@@ -257,37 +258,28 @@ function main()
                 end
             end
             
-            # --- NEW: Lymph Node Pipeline Integration ---
-            primary_h5_path = joinpath(tp_anat_dir, "primary_masks.h5")
-            if !isfile(primary_h5_path)
-                println("    Packing NIfTI files into $primary_h5_path...")
-                pack_script_1 = joinpath(@__DIR__, "pack_h5_gzip.py")
-                pack_script_2 = joinpath(@__DIR__, "pack_h5_meta.py")
+            # --- Lymph Node Rules Integration (via MedEye3d ln_julia_env + lymph_node_rules) ---
+            ln_root = get(ENV, "LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules")
+            ln_runner = joinpath(@__DIR__, "run_lymph_node_rules.jl")
+            ln_env = joinpath(@__DIR__, "ln_julia_env")
+            ln_final_h5 = joinpath(tp_anat_dir, "final_results_gpu.h5")
+            ln_dir_out = joinpath(data_dir, "lymph_nodes")
+            if !isfile(ln_final_h5) && !isfile(joinpath(ln_dir_out, "all_lymph_nodes.nii.gz")) && isdir(ln_root) && isfile(ln_runner)
                 try
-                    run(`python3 $pack_script_1 $tp_anat_dir`)
-                    run(`python3 $pack_script_2 $tp_anat_dir`)
-                catch e
-                    println("    ⚠️ Failed to pack HDF5: $e")
-                end
-            end
-
-            if isfile(primary_h5_path)
-                ln_root = get(ENV, "LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules")
-                ln_script = joinpath(ln_root, "src", "julia_gpu", "main", "run_gpu_single.jl")
-                ln_out_h5 = joinpath(tp_anat_dir, "lymph_node_results.h5")
-                try
-                    if !isfile(ln_out_h5)
-                        if isfile(ln_script)
-                            println("    Triggering external lymph_node_rules on $primary_h5_path...")
-                            run(`julia --project=$(joinpath(ln_root, "src", "julia_gpu")) $ln_script $tp_anat_dir`)
-                            println("    ✅ Lymph Node Pipeline completed via external repo ($ln_root).")
-                        else
-                            println("    ⚠️  No precomputed $ln_out_h5 found and external LN_RULES_DIR ($ln_root) unavailable; skipping LN step.")
-                        end
-                    end
+                    ln_work_dir = joinpath(data_dir, "ln_rules_work_$(basename(tp_anat_dir))")
+                    mkpath(ln_work_dir)
+                    ct_link = joinpath(ln_work_dir, "Fixed_CT_Volume.nii.gz")
+                    seg_link = joinpath(ln_work_dir, "segmentations")
+                    !ispath(ct_link) && symlink(abspath(ct_fname_full), ct_link)
+                    !ispath(seg_link) && symlink(abspath(tp_anat_dir), seg_link)
+                    println("    Triggering external lymph_node_rules on $ln_work_dir...")
+                    run(`julia --project=$ln_env $ln_runner $ln_work_dir --ln-root $ln_root --out-ln-dir $ln_dir_out`)
+                    println("    ✅ Lymph Node Pipeline completed via external repo ($ln_root).")
                 catch e
                     println("    ⚠️  External Lymph Node Pipeline failed: $e")
                 end
+            elseif !isdir(ln_root)
+                println("    ⚠️  External LN_RULES_DIR ($ln_root) unavailable; skipping LN step.")
             end
         end
         

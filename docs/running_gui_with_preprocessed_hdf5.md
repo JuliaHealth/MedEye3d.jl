@@ -2,6 +2,9 @@
 
 This guide explains how to launch and operate the interactive medical visualization GUI (**MedEye3d.jl**) with the preprocessed 4-timepoint PSMA cohort dataset (`preprocessed_volumes.h5`).
 
+> [!NOTE]
+> Need to build `preprocessed_volumes.h5` from raw DICOM/NIfTI data? See the modality-by-modality guides in **[`docs/preprocessing/`](preprocessing/README.md)** ([PET/CT](preprocessing/pet_ct_preprocessing.md), [SPECT/CT](preprocessing/spect_ct_preprocessing.md), [MRI](preprocessing/mri_preprocessing.md), and [`lymph_node_rules` integration](preprocessing/lymph_node_rules_integration.md)).
+
 ---
 
 ## 1. Quick Launch Commands
@@ -126,8 +129,9 @@ The viewer opens two synchronized windows:
 | **Window / Level** | **Middle-Click Drag** or **Shift + Left-Click Drag** (adjusts brightness/contrast) |
 | **Paint / Edit Mask**| **Left-Click Drag** (draws segmentation voxels on active mask layer) |
 | **Erase Mask** | **Ctrl + Left-Click Drag** (erases mask voxels) |
-| **Next Lesion** | Press `N` or click next in Makie lesion dropdown |
-| **Previous Lesion** | Press `P` or click previous in Makie lesion dropdown |
+| **Next Lesion** | Press `Down ↓` or click next in Makie lesion dropdown (`N` creates a new lesion) |
+| **Previous Lesion** | Press `Up ↑` or click previous in Makie lesion dropdown |
+| **Prior Report (EN)** | Press `Ctrl + R` or `F10` (or click `[Ctrl+R / F10] View Prior Report`) |
 | **Cycle Timepoint**| Alt + Scroll or use Timepoint slider |
 | **Exit Viewer** | Close window or press `Esc` |
 

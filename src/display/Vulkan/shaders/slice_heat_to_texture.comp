@@ -2,14 +2,19 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, r32f) uniform readonly image3D img_heat;
-layout(set = 0, binding = 1, r16i) uniform writeonly iimage2D img_tex;
+layout(set = 0, binding = 1, r16i) uniform iimage2D img_tex;
 
 layout(push_constant) uniform PushConstants {
     float theta;
-    int slice_dim; // 1=X (sagittal), 2=Y (coronal), 3=Z (axial)
-    int slice_idx; // 0-indexed slice coordinate in that dimension
-    uint active_id; // the label to write if threshold passed
-    int dilation_radius; // 0, 1, 2, or 3 voxels
+    int slice_dim;        // 1=X (sagittal), 2=Y (coronal), 3=Z (axial)
+    int slice_idx;        // 0-indexed slice coordinate in that dimension
+    uint active_id;       // the label to write if threshold passed
+    int dilation_radius;  // 0, 1, 2, or 3 voxels
+    int use_box;          // 0 = full slice, 1 = restrict updates to [box_min, box_max]
+    int _pad0;
+    int _pad1;
+    ivec4 box_min;        // 0-indexed inclusive min corner
+    ivec4 box_max;        // 0-indexed inclusive max corner
 } pc;
 
 void main() {
@@ -17,6 +22,7 @@ void main() {
     ivec2 tex_size = imageSize(img_tex);
     if (any(greaterThanEqual(pos, tex_size))) return;
 
+    ivec3 dims = imageSize(img_heat);
     ivec3 vol_pos;
     if (pc.slice_dim == 1) {
         vol_pos = ivec3(pc.slice_idx, pos.x, pos.y);
@@ -25,41 +31,42 @@ void main() {
     } else {
         vol_pos = ivec3(pos.x, pos.y, pc.slice_idx);
     }
+    if (any(lessThan(vol_pos, ivec3(0))) || any(greaterThanEqual(vol_pos, dims))) return;
+
+    if (pc.use_box != 0) {
+        if (any(lessThan(vol_pos, pc.box_min.xyz)) || any(greaterThan(vol_pos, pc.box_max.xyz))) {
+            return;
+        }
+    }
 
     int r = clamp(pc.dilation_radius, 0, 3);
-    if (r <= 0) {
-        float heat = imageLoad(img_heat, vol_pos).r;
-        if (heat >= pc.theta) {
-            imageStore(img_tex, pos, ivec4(int(pc.active_id), 0, 0, 0));
-        }
-        return;
-    }
-
-    ivec3 dims = imageSize(img_heat);
-    if (imageLoad(img_heat, clamp(vol_pos, ivec3(0), dims - ivec3(1))).r >= pc.theta) {
-        imageStore(img_tex, pos, ivec4(int(pc.active_id), 0, 0, 0));
-        return;
-    }
-
-    int r2 = r * r;
-    bool hit = false;
-    for (int dz = -r; dz <= r && !hit; ++dz) {
-        int nz = clamp(vol_pos.z + dz, 0, dims.z - 1);
-        for (int dy = -r; dy <= r && !hit; ++dy) {
-            int dzy2 = dz * dz + dy * dy;
-            if (dzy2 > r2) continue;
-            int ny = clamp(vol_pos.y + dy, 0, dims.y - 1);
-            for (int dx = -r; dx <= r; ++dx) {
-                if (dzy2 + dx * dx > r2) continue;
-                int nx = clamp(vol_pos.x + dx, 0, dims.x - 1);
-                if (imageLoad(img_heat, ivec3(nx, ny, nz)).r >= pc.theta) {
-                    hit = true;
-                    break;
+    bool hit = imageLoad(img_heat, vol_pos).r >= pc.theta;
+    if (!hit && r > 0) {
+        int r2 = r * r;
+        for (int dz = -r; dz <= r && !hit; ++dz) {
+            int nz = clamp(vol_pos.z + dz, 0, dims.z - 1);
+            for (int dy = -r; dy <= r && !hit; ++dy) {
+                int dzy2 = dz * dz + dy * dy;
+                if (dzy2 > r2) continue;
+                int ny = clamp(vol_pos.y + dy, 0, dims.y - 1);
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (dzy2 + dx * dx > r2) continue;
+                    int nx = clamp(vol_pos.x + dx, 0, dims.x - 1);
+                    if (imageLoad(img_heat, ivec3(nx, ny, nz)).r >= pc.theta) {
+                        hit = true;
+                        break;
+                    }
                 }
             }
         }
     }
+
     if (hit) {
         imageStore(img_tex, pos, ivec4(int(pc.active_id), 0, 0, 0));
+    } else {
+        int cur = imageLoad(img_tex, pos).r;
+        if (cur == int(pc.active_id)) {
+            imageStore(img_tex, pos, ivec4(0, 0, 0, 0));
+        }
     }
 }

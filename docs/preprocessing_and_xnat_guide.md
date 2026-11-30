@@ -1,5 +1,14 @@
 # MedEye3D: Preprocessing Pipelines, AI Models, Docker & XNAT Integration Guide
 
+> [!IMPORTANT]
+> **Detailed Modality-Specific Manuals & External Checkpoints (`docs/preprocessing/`):**
+> - **[Preprocessing Documentation Hub](preprocessing/README.md)** — Full HDF5 schema, modality matrix, and script/repository map
+> - **[PET/CT Preprocessing & Semi-Supervised Edge Models](preprocessing/pet_ct_preprocessing.md)** — SUV calibration, TotalSegmentator/CADS/MuscleMap/NV-Segment/Skellytour, `TotalSegEdgePDE`/`HED3D-Ultra`, and Heat-GDT tensor generation
+> - **[SPECT/CT ($^{177}\text{Lu}$-PSMA) Preprocessing](preprocessing/spect_ct_preprocessing.md)** — Post-therapy counts vs SUV normalization, organ-referenced scaling, and multi-timepoint registration
+> - **[MRI & Multiparametric Prostate MRI Preprocessing](preprocessing/mri_preprocessing.md)** — CT↔MRI surface-guided registration, `TotalSeg` MRI tasks (`total_mr`), NV-Segment-CTMR, Prostate zones, and HED3D MRI diffusivities
+> - **[`lymph_node_rules` Integration & Data Requirements](preprocessing/lymph_node_rules_integration.md)** — How to run the external `lymph_node_rules` pipeline (`lymph_node_outputs/` -> `ATLAS/lymph_nodes`), required data & known gotchas
+> - **[External Models, Tokens & XNAT `temp` Edge Checkpoints](preprocessing/external_models_and_tokens.md)** — Step-by-step instructions to obtain TotalSegmentator & HuggingFace tokens, download VISTA-3D/MuscleMap/CADS/Skellytour/Prostate weights, and fetch semi-supervised edge models from XNAT project `temp` (`SEMISUPERVISED_EDGE_MODELS`)
+
 This guide provides an end-to-end operational manual for assembling, preprocessing, and deploying multi-modal, longitudinal patient cases into **MedEye3D**, with automated storage and discovery in **XNAT**.
 
 ---
@@ -52,7 +61,7 @@ Deep learning inference (TotalSegmentator, Skellytour, nnInteractive, nnU-Net) r
 
 ### 2.1. Docker Container: `medeye3d-ai`
 
-The worker image is defined in [`scripts/ai/Dockerfile`](file:///workspaces/MedEye3d.jl/scripts/ai/Dockerfile):
+The worker image is defined in [`scripts/ai/Dockerfile`](../scripts/ai/Dockerfile):
 - **Base Image**: `pytorch/pytorch:2.4.0-cuda11.8-cudnn9-runtime`
 - **System Utilities**: `dcm2niix`, `git`, `unzip`, `curl`, `wget`
 - **Python Libraries**: `TotalSegmentator`, `Skellytour`, `nnunetv2`, `monai`, `SimpleITK`, `h5py`, `requests`
@@ -76,8 +85,8 @@ docker run -d --restart=unless-stopped \
   medeye3d-ai:latest
 ```
 
-* **Windows PowerShell**: Use [`scripts/ai/start_docker_worker.ps1`](file:///workspaces/MedEye3d.jl/scripts/ai/start_docker_worker.ps1) which automatically detects Docker Desktop and starts the worker with GPU passthrough.
-* **Linux Shell**: Use [`scripts/ai/start_docker_worker.sh`](file:///workspaces/MedEye3d.jl/scripts/ai/start_docker_worker.sh).
+* **Windows PowerShell**: Use [`scripts/ai/start_docker_worker.ps1`](../scripts/ai/start_docker_worker.ps1) which automatically detects Docker Desktop and starts the worker with GPU passthrough.
+* **Linux Shell**: Use [`scripts/ai/start_docker_worker.sh`](../scripts/ai/start_docker_worker.sh).
 
 ---
 
@@ -85,15 +94,15 @@ docker run -d --restart=unless-stopped \
 
 | Script | Language | Purpose |
 |---|---|---|
-| [`scripts/xnat/xnat_preprocess_patient.sh`](file:///workspaces/MedEye3d.jl/scripts/xnat/xnat_preprocess_patient.sh) | Bash | Master orchestrator: downloads raw scans, runs Skellytour & rules, packages HDF5, and uploads to XNAT. |
-| [`scripts/xnat/xnat_preproc_worker.jl`](file:///workspaces/MedEye3d.jl/scripts/xnat/xnat_preproc_worker.jl) | Julia | CLI worker for single actions: `download`, `process`, `upload`, `full`. |
-| [`scripts/preprocessing/preprocess_dataset.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/preprocess_dataset.jl) | Julia | Multi-timepoint spatial resampling, scene graph parsing, and HDF5 packager. |
-| [`scripts/preprocessing/recompute_bones.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/recompute_bones.jl) | Julia | Computes cortical bone surface (`surf`) vs bone marrow (`marr`) per skeletal lesion. |
+| [`scripts/xnat/xnat_preprocess_patient.sh`](../scripts/xnat/xnat_preprocess_patient.sh) | Bash | Master orchestrator: downloads raw scans, runs Skellytour & rules, packages HDF5, and uploads to XNAT. |
+| [`scripts/xnat/xnat_preproc_worker.jl`](../scripts/xnat/xnat_preproc_worker.jl) | Julia | CLI worker for single actions: `download`, `process`, `upload`, `full`. |
+| [`scripts/preprocessing/preprocess_dataset.jl`](../scripts/preprocessing/preprocess_dataset.jl) | Julia | Multi-timepoint spatial resampling, scene graph parsing, and HDF5 packager. |
+| [`scripts/preprocessing/recompute_bones.jl`](../scripts/preprocessing/recompute_bones.jl) | Julia | Computes cortical bone surface (`surf`) vs bone marrow (`marr`) per skeletal lesion. |
 | External `$LN_RULES_DIR` (`PrimaryHDF5.jl`) | Julia | Anatomical landmark extraction and multi-mask HDF5 aggregation (separate `lymph_node_rules` repo). |
-| [`scripts/registration/rerun_mri_registration.py`](file:///workspaces/MedEye3d.jl/scripts/registration/rerun_mri_registration.py) | Python | Surface-based 11-organ registration of mpMRI to baseline CT. |
-| [`scripts/preprocessing/prepare_psma_case_for_medeye3d.py`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/prepare_psma_case_for_medeye3d.py) | Python | Assembles multi-timepoint PSMA PET/CT + mpMRI directory structure. |
-| [`scripts/preprocessing/reprocess_mri_tps.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/reprocess_mri_tps.jl) | Julia | Resamples MRI timepoints (TP 3-6) into baseline frame using registration transforms. |
-| [`scripts/preprocessing/embed_prostate_anatomy.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/embed_prostate_anatomy.jl) | Julia | Embeds prostate zonal anatomy (PZ, TZ, SV) into the HDF5 volume. |
+| [`scripts/registration/rerun_mri_registration.py`](../scripts/registration/rerun_mri_registration.py) | Python | Surface-based 11-organ registration of mpMRI to baseline CT. |
+| [`scripts/preprocessing/prepare_psma_case_for_medeye3d.py`](../scripts/preprocessing/prepare_psma_case_for_medeye3d.py) | Python | Assembles multi-timepoint PSMA PET/CT + mpMRI directory structure. |
+| [`scripts/preprocessing/reprocess_mri_tps.jl`](../scripts/preprocessing/reprocess_mri_tps.jl) | Julia | Resamples MRI timepoints (TP 3-6) into baseline frame using registration transforms. |
+| [`scripts/preprocessing/embed_prostate_anatomy.jl`](../scripts/preprocessing/embed_prostate_anatomy.jl) | Julia | Embeds prostate zonal anatomy (PZ, TZ, SV) into the HDF5 volume. |
 
 ---
 
@@ -227,7 +236,7 @@ Bimodal prostate cancer cases pair whole-body PSMA PET/CT with multiparametric p
 
 #### Step 1: 11-Organ Surface Registration (`rerun_mri_registration.py`)
 Rigid CT-to-CT registration fails between whole-body CT and dedicated prostate MRI due to different patient positioning, pelvic tilt, and organ deformations.
-[`scripts/registration/rerun_mri_registration.py`](file:///workspaces/MedEye3d.jl/scripts/registration/rerun_mri_registration.py) performs non-rigid / surface-guided alignment using **11 anatomical structures**:
+[`scripts/registration/rerun_mri_registration.py`](../scripts/registration/rerun_mri_registration.py) performs non-rigid / surface-guided alignment using **11 anatomical structures**:
 - `hip_left`, `hip_right`
 - `prostate`
 - `gluteus_maximus_left`, `gluteus_maximus_right`
@@ -244,7 +253,7 @@ python scripts/registration/rerun_mri_registration.py
 Outputs the optimized spatial alignment matrix: `Transform_FollowUp_to_Baseline_3.tfm`.
 
 #### Step 2: Multi-Timepoint Assembly (`prepare_psma_case_for_medeye3d.py`)
-[`scripts/preprocessing/prepare_psma_case_for_medeye3d.py`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/prepare_psma_case_for_medeye3d.py) structures the longitudinal dataset:
+[`scripts/preprocessing/prepare_psma_case_for_medeye3d.py`](../scripts/preprocessing/prepare_psma_case_for_medeye3d.py) structures the longitudinal dataset:
 - **TP 0**: Patient 2 Early Whole-Body PET/CT
 - **TP 1**: Patient 2 Late Whole-Body PET/CT
 - **TP 2**: Patient 1 Follow-up PET/CT
@@ -259,13 +268,13 @@ python scripts/preprocessing/prepare_psma_case_for_medeye3d.py
 ```
 
 #### Step 3: High-Resolution Resampling (`reprocess_mri_tps.jl`)
-[`scripts/preprocessing/reprocess_mri_tps.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/reprocess_mri_tps.jl) resamples the MRI sequences into the baseline frame using GPU-accelerated interpolation:
+[`scripts/preprocessing/reprocess_mri_tps.jl`](../scripts/preprocessing/reprocess_mri_tps.jl) resamples the MRI sequences into the baseline frame using GPU-accelerated interpolation:
 ```bash
 julia --project=. scripts/preprocessing/reprocess_mri_tps.jl
 ```
 
 #### Step 4: Prostate Zonal Anatomy Embedding (`embed_prostate_anatomy.jl`)
-[`scripts/preprocessing/embed_prostate_anatomy.jl`](file:///workspaces/MedEye3d.jl/scripts/preprocessing/embed_prostate_anatomy.jl) embeds the fine prostate zonal masks (Peripheral Zone, Transition Zone, Seminal Vesicles) directly into `/BASELINE/` and `/TP_3/`:
+[`scripts/preprocessing/embed_prostate_anatomy.jl`](../scripts/preprocessing/embed_prostate_anatomy.jl) embeds the fine prostate zonal masks (Peripheral Zone, Transition Zone, Seminal Vesicles) directly into `/BASELINE/` and `/TP_3/`:
 ```bash
 julia --project=. scripts/preprocessing/embed_prostate_anatomy.jl
 ```
@@ -334,6 +343,6 @@ MedEye3D writes and reads `status.json` to determine patient progress:
 ## 8. Verification & Test Suite
 
 The pipeline and XNAT integration are verified by automated test suites:
-- [`test/test_xnat_case_selection_and_preprocessing.jl`](file:///workspaces/MedEye3d.jl/test/test_xnat_case_selection_and_preprocessing.jl): Verifies query of all 420+ Lu177 cases and 130+ Prostate bimodal cases, search filtering, on-demand preprocessing dispatch, and subject resource endpoints (31/31 passed).
-- [`test/test_xnat_integration.jl`](file:///workspaces/MedEye3d.jl/test/test_xnat_integration.jl): Verifies token authentication, session keepalive, HDF5 download/upload, and `status.json` audit tracking (64/64 passed).
-- [`test/test_gui_locking_and_options.jl`](file:///workspaces/MedEye3d.jl/test/test_gui_locking_and_options.jl): Verifies GUI dropdown interaction, modal locking, and companion login window (81/81 passed).
+- [`test/test_xnat_case_selection_and_preprocessing.jl`](../test/test_xnat_case_selection_and_preprocessing.jl): Verifies query of all 420+ Lu177 cases and 130+ Prostate bimodal cases, search filtering, on-demand preprocessing dispatch, and subject resource endpoints (31/31 passed).
+- [`test/test_xnat_integration.jl`](../test/test_xnat_integration.jl): Verifies token authentication, session keepalive, HDF5 download/upload, and `status.json` audit tracking (64/64 passed).
+- [`test/test_gui_locking_and_options.jl`](../test/test_gui_locking_and_options.jl): Verifies GUI dropdown interaction, modal locking, and companion login window (81/81 passed).

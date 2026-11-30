@@ -11,7 +11,7 @@
 2. **Separate CT and MRI `max_anatomy`**:
    - Stop displaying CT `max_anatomy` over MRI timepoints (`TFM_*` groups). MRI timepoints own their dedicated 8-zone prostate `max_anatomy` (or remain empty if no prostate segmentation exists).
 3. **Cohort-Wide Repair**:
-   - Rebuild clean CT `max_anatomy` and MRI `max_anatomy` from `raw/` data across all `Prostata_bimodal` cohort cases using [repair_cads_max_anatomy.py](file:///workspaces/MedEye3d.jl/scripts/preprocessing/repair_cads_max_anatomy.py), validate against the stored atlas (`match >= 0.999`), and re-merge CADS with the corrected rules.
+   - Rebuild clean CT `max_anatomy` and MRI `max_anatomy` from `raw/` data across all `Prostata_bimodal` cohort cases (originally orchestrated via historical batch script `scripts/preprocessing/repair_cads_max_anatomy.py`, now consolidated into [`batch_process_cohort_dual_gpu.py`](../scripts/preprocessing/batch_process_cohort_dual_gpu.py)), validate against the stored atlas (`match >= 0.999`), and re-merge CADS with the corrected rules.
 
 ---
 
@@ -39,8 +39,8 @@
   - Added ontology entries in [max_anatomy_to_ontology.json](file:///workspaces/MedEye3d.jl/assets/max_anatomy_to_ontology.json) (marking `lacrimal_gland_left/right` and `pituitary_gland` as benign/physiological PSMA uptake).
   - Added display name mappings in [LesionAssociation.jl](file:///workspaces/MedEye3d.jl/src/display/LesionAssociation.jl).
 - **Batch Processing & Sync Scripts**:
-  - [batch_cads_cohort.py](file:///workspaces/MedEye3d.jl/scripts/preprocessing/batch_cads_cohort.py): Ran CADS Tasks 556 & 558 across `117` cases in `data/cases/Prostata_bimodal/`.
-  - [sync_cads_to_xnat.py](file:///workspaces/MedEye3d.jl/scripts/preprocessing/sync_cads_to_xnat.py): Script to upload updated `preprocessed_volumes.h5` files to XNAT `MEDEYE3D` resources.
+  - `scripts/preprocessing/batch_cads_cohort.py` *(historical one-off batch runner, superseded by [`batch_process_cohort_dual_gpu.py`](../scripts/preprocessing/batch_process_cohort_dual_gpu.py))*: Ran CADS Tasks 556 & 558 across `117` cases in `data/cases/Prostata_bimodal/`.
+  - `scripts/preprocessing/sync_cads_to_xnat.py` *(historical upload helper)*: Script to upload updated `preprocessed_volumes.h5` files to XNAT `MEDEYE3D` resources.
 
 ### C. `max_anatomy` Protection & MRI Separation Fixes (Today)
 - **Fixed [cads_anatomy_wiring.py](file:///workspaces/MedEye3d.jl/scripts/preprocessing/cads_anatomy_wiring.py)**:

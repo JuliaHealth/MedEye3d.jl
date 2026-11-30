@@ -428,20 +428,43 @@ def handle_client(conn):
                     ct_p = data.get("ct_path")
                     out_d = data.get("out_dir")
                     mode_flag = data.get("mode", "--fast")
-                    cmd_list = [
-                        "python3",
-                        "/mnt/big/project_ssd/project_ssd/lymph_node_rules/src/anatomy_segmentation/run_segmentation.py",
-                        ct_p, out_d, mode_flag
-                    ]
-                    # Also append task all if mode is fast, or whatever
+                    ln_root = os.environ.get("LN_RULES_DIR", "/mnt/big/project_ssd/lymph_node_rules")
+                    seg_script = os.path.join(ln_root, "src", "anatomy_segmentation", "run_segmentation.py")
+                    seg_py = os.environ.get(
+                        "LN_SEG_PYTHON",
+                        os.path.join(ln_root, "for_joanna", ".local", "conda", "envs", "seg", "bin", "python"),
+                    )
+                    if not os.path.isfile(seg_py):
+                        seg_py = sys.executable
+
+                    cmd_list = [seg_py, seg_script, ct_p, out_d]
+                    if mode_flag in ("--fast", "--high_res"):
+                        cmd_list.append(mode_flag)
                     if "--task" not in data:
                         cmd_list.extend(["--task", "all"])
-                        
+
                     env = os.environ.copy()
-                    env["PYTHONPATH"] = "/mnt/big/project_ssd/project_ssd/lymph_node_rules"
-                    
+                    env["PYTHONPATH"] = ln_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+                    seg_bin = os.path.dirname(seg_py)
+                    env["PATH"] = seg_bin + ":" + env.get("PATH", "")
+
+                    print(f"[Worker] Running MuscleMap pre-pass (clean PYTHONPATH) + anatomical segmentation...")
+                    mm_bin = os.path.join(seg_bin, "mm_segment")
+                    mm_marker = os.path.join(out_d, ".musclemap_task_completed")
+                    if os.path.isfile(mm_bin) and not os.path.isfile(mm_marker):
+                        mm_env = os.environ.copy()
+                        mm_env.pop("PYTHONPATH", None)
+                        mm_env["PATH"] = seg_bin + ":" + mm_env.get("PATH", "")
+                        mm_ov = os.environ.get("MM_OVERLAP", "50")
+                        mm_ch = os.environ.get("MM_CHUNK_SIZE", "8")
+                        if subprocess.run([mm_bin, "-i", ct_p, "-o", out_d, "-s", mm_ov, "-c", mm_ch], env=mm_env).returncode == 0:
+                            open(mm_marker, "w").write("completed\n")
+
                     print(f"[Worker] Running anatomical segmentation: {' '.join(cmd_list)}")
                     subprocess.run(cmd_list, check=True, env=env)
+                    post_script = os.path.join(ln_root, "src", "anatomy_segmentation", "postprocess_anatomy.py")
+                    if os.path.isfile(post_script):
+                        subprocess.run([seg_py, post_script, out_d], check=True, env=env)
                     response = {"status": "success", "message": "Anatomy segmentation finished"}
                 else:
                     response = {"status": "error", "message": "Unknown command"}

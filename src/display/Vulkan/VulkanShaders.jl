@@ -436,10 +436,11 @@ function _generate_mask_overlay_code(notcont, cont, discrete)
                                     break;
                                 }
                             }
+                            float opacScale_$(n) = clamp(alpha_$(n) * 2.0, 0.0, 2.0);
                             if (isMapped_$(n)) {
-                                alpha_$(n) = clamp(params.$(n)ColorMask.r, 0.0, 1.0);
+                                alpha_$(n) = clamp(params.$(n)ColorMask.r * opacScale_$(n), 0.0, 1.0);
                             } else {
-                                alpha_$(n) = clamp(params.$(n)ColorMask.g, 0.0, 1.0);
+                                alpha_$(n) = clamp(params.$(n)ColorMask.g * opacScale_$(n), 0.0, 1.0);
                             }
                         }
                     } else if (params.$(n)allowedIDCount > 0) {

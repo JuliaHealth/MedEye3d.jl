@@ -1,6 +1,6 @@
 # MedEye3d Keyboard Shortcuts & Controls Reference
 
-> **Last Updated**: 2026-11-03 — Added **Lesion Deletion** (`Ctrl+Del`, `Ctrl+Backspace`, or `[x]` GUI button) with full **Ctrl+Z undo** support, and **Move Lesion Mode** (`V` key). Fixed crosshair display on bottom row of quad MRI view on M2 second screen.
+> **Last Updated**: 2026-11-24 — Added **Heat-GDT Slider Scroll** shortcuts (`Left Ctrl + Scroll` for **Size ±**, `Left Alt + Scroll` for **Dilate** when Heat-GDT is active), **Heat-GDT Edge Guidance** shortcuts (`Shift + G / B / T / P`), and **`Ctrl + R`** / **`F10`** shortcut for the translated English **Prior / Original Report** window (keeping **`R`** as *Reject lesion* and **`Up ↑` / `Down ↓`** as *Previous / Next lesion*). Also documents **Lesion Deletion** (`Ctrl+Del`, `Ctrl+Backspace`, or `[x]` GUI button) with **Ctrl+Z undo** and **Move Lesion Mode** (`V` key).
 
 ---
 
@@ -33,15 +33,24 @@
 | **Ctrl + Del** | Delete the currently active lesion (zeros mask voxels, removes metadata) | ✅ Lesion dropdown + metadata update |
 | **Ctrl + Backspace** | Delete the currently active lesion (alternative shortcut) | ✅ Same as Ctrl+Del |
 | **[x]** button *(Makie sidebar)* | Delete lesion via GUI — shows "Yes, Delete" / "Cancel" confirmation | ✅ Confirmation row toggles |
-| **Ctrl + Z** | Undo last action (restores deleted lesion — mask voxels, metadata, mappings) | ✅ Full restore |
+| **Ctrl + Z** | Undo last action — lesion edits (manual paint/erase strokes, Heat-GDT 1-Click/Wand & Size/Dilate/Smooth adjustments + Vulkan GPU state, AI/HELPNet/NNInteractive/PETTumor commits, Move Lesion, Revert to AI) **or** lesion deletion | ✅ Full restore (masks, Vulkan GPU buffers, metadata) |
 
-> **Safety**: `Ctrl+Del` and `Ctrl+Backspace` delete immediately without confirmation (works in both the **GLFW viewer** and the **Makie metadata window**). The `[x]` button in the Makie sidebar shows a confirmation prompt. All deletions can be reversed with **Ctrl+Z** (in both windows) — the undo stack preserves mask voxels, metadata, organ mappings, and segment data.
+> **Safety**: `Ctrl+Del` and `Ctrl+Backspace` delete immediately without confirmation (works in both the **GLFW viewer** and the **Makie metadata window**). The `[x]` button in the Makie sidebar shows a confirmation prompt. All editing changes and lesion deletions can be reversed step-by-step with **Ctrl+Z** (in both windows, up to 20 actions LIFO) — restoring changed 3D mask voxels, Vulkan slice & Heat-GDT GPU state, LesionEditsRecorder state, and lesion metadata.
 
 ## Move Lesion Mode
 
 | Shortcut | Action | GUI Sync |
 |----------|--------|----------|
 | **V** | Toggle move lesion mode — click to reposition the current lesion centroid | ✅ "Move" button turns green |
+
+## Prior / Original Report (English Translation)
+
+| Shortcut | Action | Window Support | GUI Sync |
+|----------|--------|----------------|----------|
+| **Ctrl + R** | Open/refresh the Prior / Original Radiological Report window translated to English *(keeps plain `R` as Reject lesion and `Shift + R` as Flag registration)* | Works in **Main GLFW Window** and **Makie Metadata Window** | ✅ Equivalent to clicking **`[Ctrl+R / F10] View Prior Report`** |
+| **F10** | Same — open/refresh the translated English Prior / Original Report window | Works in **Main GLFW Window** and **Makie Metadata Window** | ✅ Equivalent to clicking **`[Ctrl+R / F10] View Prior Report`** |
+
+> **Note**: Plain **`R`** remains **Reject current lesion**, **`Shift + R`** remains **Flag registration QC**, and **`Up ↑` / `Down ↓`** handle **Previous / Next lesion**. For the prior radiological report window, use **`Ctrl + R`** or **`F10`**.
 
 ## Timepoint Navigation
 
@@ -68,6 +77,19 @@
 
 > **Heat-GDT Mode**: Press **G** to toggle Heat-GDT mode, or press **W** for the One-Shot Wand (which creates a new lesion and auto-arms Heat-GDT). When active, hold the left mouse button to run heat diffusion — the longer you hold, the more the segmentation grows (K increases at 30 steps/second). You must be in **edit mode** (press **E** first, unless you used **W**) for the hold to work. If you used **W**, Heat-GDT mode will automatically deactivate when you release the mouse button.
 
+### Heat-GDT Edge Guidance Mode (`Both` / `CT` / `PET`)
+
+| Shortcut | Action | Window Support | GUI Sync |
+|----------|--------|----------------|----------|
+| **Shift + G** | Cycle Heat-GDT edge guidance mode (`Both` → `CT` → `PET` → `Both`) | **Main GLFW Window** & **Makie Metadata Window** | ✅ Edge button (`Both` / `CT` / `PET`) turns green + status updates |
+| **Shift + B** | Switch Heat-GDT edge guidance to **Both** (`:combined` — CT + PET) | **Main GLFW Window** & **Makie Metadata Window** | ✅ **Both** button turns green |
+| **Shift + T** | Switch Heat-GDT edge guidance to **CT Only** (`:ct_only`) | **Main GLFW Window** & **Makie Metadata Window** | ✅ **CT** button turns green |
+| **Shift + P** | Switch Heat-GDT edge guidance to **PET Only** (`:pet_only`) | **Main GLFW Window** & **Makie Metadata Window** | ✅ **PET** button turns green |
+| **Left Ctrl + Scroll** | Adjust Heat-GDT **Size ±** slider (`±0.5` per step, `±1.0` with Shift — shrinks monotonically down to the 1-voxel seed point or expands along Heat-GDT contours) *(when Heat-GDT mode is active)* | **Main GLFW Window** & **Makie Metadata Window** | ✅ `Size ±` slider syncs & re-applies mask |
+| **Left Alt + Scroll** | Adjust Heat-GDT **Dilate** slider (`±1 vox` across `0..3`) *(when Heat-GDT mode is active)* | **Main GLFW Window** & **Makie Metadata Window** | ✅ `Dilate` slider & label sync |
+| **` + Scroll** | Adjust discrete label overlay opacity (`±0.05` fine, `±0.15` with Shift; works in single and comparison modes) | **Main & M2 GLFW Windows** | ✅ Label Opacity slider syncs |
+| **S + Scroll** | Adjust PET SUV window upper bound (`±1.0` fine, `±5.0` with Shift, up to `100.0` SUV; tapping `S` without scrolling still toggles Sync Scroll) | **Main & M2 GLFW Windows** | ✅ PET window slider & textbox sync |
+
 ## Lesion Display Modes (Single / Multi)
 
 You can toggle between viewing only the active lesion (Single Lesion Mode) or all lesions simultaneously (Multi Lesion Mode).
@@ -85,9 +107,9 @@ You can toggle between viewing only the active lesion (Single Lesion Mode) or al
 | **K** | Toggle Lesion mask visibility | ✅ Lesion button toggles |
 | **J** | Toggle Bone Marrow visibility | ✅ Marrow button toggles |
 | **I** | Toggle Bone Surface visibility | ✅ Surf button toggles |
-| **Q (hold)** | Temporarily hide all mask overlays | ✅ Preserves prior manual mask state |
-| **P (hold)** | Hide masks (keeps CT and PET/SPECT visible) | ✅ Preserves prior manual mask state |
-| **T (hold)** | Show only CT (hides everything else) | ✅ Preserves prior manual mask state |
+| **Q (hold)** | Temporarily hide all mask overlays *(keeps CT and PET/SPECT visible)* | ✅ Preserves prior manual mask state |
+| **P (hold)** | Show only PET/SPECT *(hides CT, lesion masks, and overlays)* | ✅ Preserves prior manual mask & blend state |
+| **T (hold)** | Show only CT *(hides PET/SPECT and all masks/overlays)* | ✅ Preserves prior manual mask state |
 | **B** | Toggle max anatomy overlay | ✅ Anatomy button toggles |
 | **H** | Toggle crosshair overlay | ✅ Crosshair button toggles |
 | **S** or **C** | Toggle synchronized scrolling | ✅ Sync button updates |

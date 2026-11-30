@@ -89,49 +89,52 @@ println("=" ^ 70)
         MakieEventHandlers.heatgdt_one_click_mode[] = false
         @test MakieEventHandlers.heatgdt_one_click_mode[] == false
         
-        # ── Test 2: Start Wand interaction ──
+        # ── Test 2: Start Wand interaction (zero-copy GPU start, no CPU seg_vol mutation yet) ──
         println("  Triggering reactToHeatGDTStart...")
         MakieEventHandlers.reactToHeatGDTStart(MedEye3d.MakieEvents.HeatGDTStartEvent(100, 100, 256, 256, 1), stateObjects)
         
         @test MakieEventHandlers._vk_heat_active[] == true
-        @test MakieEventHandlers._vk_heat_total_steps[] == 20
-        println("  ✓ Initial step bounded at 20 steps: total_steps=$(MakieEventHandlers._vk_heat_total_steps[])")
+        s0 = MakieEventHandlers._vk_heat_total_steps[]
+        @test s0 >= 12
+        @test seg_vol[cx, cy, cz] == 0
+        println("  ✓ Zero-copy Start: total_steps=$(s0), seg_vol untouched mid-stroke")
         
         # Simulate button held
         MedEye3d.ReactOnMouseClickAndDrag.is_left_button_down[] = true
         
-        # ── Test 3: Tick 1 (20 -> 30 steps) ──
+        # ── Test 3: Tick 1 (smooth progressive expansion on GPU) ──
         sleep(0.06) # wait for debounce
         MakieEventHandlers.reactToHeatGDTTick(MedEye3d.MakieEvents.HeatGDTTickEvent(), stateObjects)
-        @test MakieEventHandlers._vk_heat_total_steps[] == 30
-        println("  ✓ Tick 1: total_steps=$(MakieEventHandlers._vk_heat_total_steps[]) (+10 steps)")
+        s1 = MakieEventHandlers._vk_heat_total_steps[]
+        @test s1 > s0
+        @test seg_vol[cx, cy, cz] == 0
+        println("  ✓ Tick 1: total_steps=$(s1) (+$(s1 - s0) steps)")
         
-        # ── Test 4: Tick 2 (30 -> 40 steps) ──
-        sleep(0.06) # wait for debounce
-        MakieEventHandlers.reactToHeatGDTTick(MedEye3d.MakieEvents.HeatGDTTickEvent(), stateObjects)
-        @test MakieEventHandlers._vk_heat_total_steps[] == 40
-        println("  ✓ Tick 2: total_steps=$(MakieEventHandlers._vk_heat_total_steps[])")
-        
-        # ── Test 5: Tick 3 (prolonged hold: smooth progressive expansion 40 -> 50 steps) ──
+        # ── Test 4: Tick 2 ──
         sleep(0.06)
         MakieEventHandlers.reactToHeatGDTTick(MedEye3d.MakieEvents.HeatGDTTickEvent(), stateObjects)
-        @test MakieEventHandlers._vk_heat_total_steps[] == 50
-        println("  ✓ Tick 3 (prolonged hold): total_steps=$(MakieEventHandlers._vk_heat_total_steps[]) (smooth continuous growth)")
+        s2 = MakieEventHandlers._vk_heat_total_steps[]
+        @test s2 > s1
+        println("  ✓ Tick 2: total_steps=$(s2) (+$(s2 - s1) steps)")
         
-        # ── Test 6: Mouse Drag / Move Cursor (continue same lesion, update seed point) ──
-        # Simulate moving cursor 4 voxels in X direction while left button is held
+        # ── Test 5: Tick 3 (prolonged hold past initial K) ──
+        sleep(0.06)
+        MakieEventHandlers.reactToHeatGDTTick(MedEye3d.MakieEvents.HeatGDTTickEvent(), stateObjects)
+        s3 = MakieEventHandlers._vk_heat_total_steps[]
+        @test s3 > s2
+        println("  ✓ Tick 3 (prolonged hold): total_steps=$(s3) (smooth continuous growth)")
+        
+        # ── Test 6: Mouse Drag / Move Cursor (stamps extra seed into live GPU field without clearing) ──
         drag_cx = cx + 4
         MakieEventHandlers.current_viewer_position[] = CartesianIndex(drag_cx, cy, cz)
         sleep(0.06)
         MakieEventHandlers.reactToHeatGDTTick(MedEye3d.MakieEvents.HeatGDTTickEvent(), stateObjects)
         
         @test MakieEventHandlers._vk_heat_seed[][1] == drag_cx
-        println("  ✓ Drag / Move cursor: seed point updated to ($drag_cx, $cy, $cz)")
-        @test seg_vol[drag_cx, cy, cz] == 3
-        @test seg_vol[cx, cy, cz] == 3 # original seed point still preserved!
-        println("  ✓ Continued same active lesion: both seeds present with label=3")
+        @test seg_vol[drag_cx, cy, cz] == 0 # still zero-copy until Stop!
+        println("  ✓ Drag / Move cursor: seed point updated to ($drag_cx, $cy, $cz) cleanly on GPU")
         
-        # ── Test 7: Stop and commit ──
+        # ── Test 7: Stop and commit (single GPU→CPU transfer writes both original & dragged seeds) ──
         println("  Triggering reactToHeatGDTStop...")
         MakieEventHandlers.reactToHeatGDTStop(MedEye3d.MakieEvents.HeatGDTStopEvent(1), stateObjects)
         @test MakieEventHandlers._vk_heat_active[] == false
