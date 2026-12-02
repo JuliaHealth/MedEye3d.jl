@@ -65,6 +65,8 @@ function run_and_save_dag(ln_root::String, case_dir::String, primary_h5::String;
         return
     end
 
+    GC.gc(true)
+    CUDA.reclaim()
     println("=== [LN Rules] Step 2: GPU DagVm station computation ($json_dir) ===")
     gen_masks, timing_dict, packed_tensor = Base.invokelatest(
         DagVm.run_pipeline, primary_h5; json_dir=json_dir, resolve_overlaps=true

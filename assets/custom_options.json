@@ -8,7 +8,11 @@
         "model",
         "contamination",
         "inflammation",
-        "Contamination"
+        "Contamination",
+        "Misregistration"
+    ],
+    "Border and Margin": [
+        "ill_Defined"
     ],
     "Inner Texture/HU": [
         "Heterogenous"
@@ -35,7 +39,8 @@
         "Seminal Vesicle",
         "Internal Iliac",
         "External Iliac",
-        "Common Iliac"
+        "Common Iliac",
+        "Cervical / Neck"
     ],
     "Alternative Hypothesis (False Positive)": [
         "Technical Artifact from foreign body",
@@ -46,7 +51,8 @@
         "model",
         "contamination",
         "inflammation",
-        "Contamination"
+        "Contamination",
+        "Misregistration"
     ],
     "Lesion Orientation": [
         "Anterior-Posterior (AP) Orientation of Long Axis",
@@ -59,6 +65,9 @@
     ],
     "Macro Pattern": [
         "Typical spread pattern"
+    ],
+    "Border / Margin": [
+        "ill_Defined"
     ],
     "Inner Texture / Density / Attenuation": [
         "Heterogenous"

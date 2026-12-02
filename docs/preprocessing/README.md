@@ -23,6 +23,7 @@ This directory documents the complete offline and XNAT-backed preprocessing pipe
 - [Lutetium Workflows Overview](../preprocessing_lutetium_workflows.md)
 - [Anatomic Segmentation Pipeline](../anatomy_segmentation_pipeline.md)
 - [Heat-GDT GPU Pipeline](../heat_gdt_gpu_pipeline.md) and [Heat-Kernel Technical Guide](../heat_kernel_guide.md)
+- [UOT & Sliding-Laplacian Lesion Tracking Design](../lesion_tracking_ubalanced_OT.md)
 - [Running the GUI with `preprocessed_volumes.h5`](../running_gui_with_preprocessed_hdf5.md)
 
 ---
@@ -86,7 +87,9 @@ To keep viewer startup and Vulkan slice scrolling sub-second, every preprocessed
 | [`repair_cohort_mri_registration.py`](../../scripts/preprocessing/repair_cohort_mri_registration.py) | MRI -> CT | Recomputes Procrustes bone-landmark + SWD prostate registration and resamples MRI volumes |
 | [`run_prostate_seg_missing.py`](../../scripts/preprocessing/run_prostate_seg_missing.py) | MRI | Runs `Dataset501_ProstateZonesLesions` (`T2W + ADC + DWI`) for 8 prostate zones + Label 9 MRI lesions |
 | [`audit_full_cohort.py`](../../scripts/preprocessing/audit_full_cohort.py) | PET/CT + MRI | Verifies HDF5 invariants, CT–MRI prostate Dice, `xnat_cache`, and XNAT consistency |
-| [`preprocess_dataset.jl`](../../scripts/preprocessing/preprocess_dataset.jl) | SPECT/CT + PET/CT | Julia ITK resampling, `scene_hierarchy.json` parsing, SPECT scaling, `BONE_SUBSEG`, and `compute_diffusivity.jl` dispatch |
+| [`preprocess_dataset.jl`](../../scripts/preprocessing/preprocess_dataset.jl) | SPECT/CT + PET/CT | Julia ITK resampling, `scene_hierarchy.json` parsing, SPECT scaling, `BONE_SUBSEG`, `compute_diffusivity.jl` dispatch, and optional `--uot-tracking` / `--uot-write-matches` Phase 5b hook |
+| [`uot_lesion_tracking.py`](../../scripts/preprocessing/uot_lesion_tracking.py) | All (`PET/CT`, `SPECT/CT`, `MRI`) | Stage 1 Python UOT + Pace sliding-Laplacian + MIND-SVF + Varadhan geodesic lesion tracker (`CONT`/`DIS`/`APP`/`SPLIT`/`MERGE`); opt-in via `--run-uot-tracking` in `preprocess_from_raw.py` |
+| [`run_uot_lesion_tracking.jl`](../../scripts/preprocessing/run_uot_lesion_tracking.jl) | All (`PET/CT`, `SPECT/CT`, `MRI`) | Stage 2 native Julia CLI wrapping [`MedEye3d.UOTLesionTracker`](../../src/preprocessing/UOTLesionTracker.jl) (GPU/CPU `KernelAbstractions` MIND-SVF, matrix-free PCG Varadhan geodesics, FUGW, HDF5 `_meta_/matches.json` export) |
 | [`recompute_bones.jl`](../../scripts/preprocessing/recompute_bones.jl) | SPECT/CT + PET/CT | Extracts cortical surface vs trabecular marrow (`BONE_SUBSEG`, `Bone_Subsegments_0.h5`) |
 | [`generate_modality_diffusivities.jl`](../../scripts/preprocessing/generate_modality_diffusivities.jl) | SPECT/CT + PET/CT | Pure-Julia HED3D-Ultra CT-only and PET/SPECT-only diffusivity computation |
 | [`xnat_preprocess_patient.sh`](../../scripts/xnat/xnat_preprocess_patient.sh) & [`xnat_preproc_worker.jl`](../../scripts/xnat/xnat_preproc_worker.jl) | SPECT/CT + PET/CT | XNAT download -> Skellytour -> LN rules -> HDF5 package -> XNAT upload orchestrator |

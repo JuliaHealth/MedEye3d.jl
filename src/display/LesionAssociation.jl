@@ -15,7 +15,7 @@ const MATCH_GROUPS = Dict{Int, Vector{Tuple{String, Int, String}}}()
 export load_associations, save_associations, get_children, map_link
 export parse_nrrd_segment_names, load_matches_json, load_matches_from_h5, save_matches_to_h5, get_match_groups
 export find_cross_tp_lesion, get_group_id_for_lesion
-export update_match_group!, remove_from_match_group!
+export update_match_group!, remove_from_match_group!, snapshot_match_groups_for_lesion, restore_match_groups!
 
 """
 Parse NRRD seg.nrrd header to extract LabelValue → Name mapping.
@@ -219,6 +219,31 @@ function update_match_group!(src_node::String, src_seg_int::Int, dst_node::Strin
     end
     
     save_matches_to_h5(h5_path)
+end
+
+"""
+Snapshot any match groups containing `(node, seg_int)` before removal so undo can restore them.
+"""
+function snapshot_match_groups_for_lesion(node::String, seg_int::Int)::Dict{Int, Vector{Tuple{String, Int, String}}}
+    snap = Dict{Int, Vector{Tuple{String, Int, String}}}()
+    isempty(node) && return snap
+    for (gid, members) in MATCH_GROUPS
+        if any(m -> m[1] == node && m[2] == seg_int, members)
+            snap[gid] = copy(members)
+        end
+    end
+    return snap
+end
+
+"""
+Restore match group entries captured by `snapshot_match_groups_for_lesion` and persist to HDF5.
+"""
+function restore_match_groups!(snap::Dict{Int, Vector{Tuple{String, Int, String}}}, h5_path::String = _get_active_h5_for_assoc())
+    isempty(snap) && return
+    for (gid, members) in snap
+        MATCH_GROUPS[gid] = copy(members)
+    end
+    !isempty(h5_path) && isfile(h5_path) && save_matches_to_h5(h5_path)
 end
 
 """

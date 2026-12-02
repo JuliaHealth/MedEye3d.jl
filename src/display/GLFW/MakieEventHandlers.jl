@@ -3171,10 +3171,33 @@ end
 # ──────────────────────────────────────────────────────────────────────────────
 
 """
+Resolve `(panel_tp, force_unpermuted)` for display panel `p` respecting MRI multimodal, MRI compare, and TP compare modes.
+"""
+function _panel_tp_and_unpermuted(stateObjects::Vector{StateDataFields}, p::Int)::Tuple{Int, Bool}
+    is_mri_main = mri_main_multimodal_mode[] && p in (1, 2, 3, 4)
+    is_mri_cmp = mri_compare_mode[] && p in (6, 7, 8, 9)
+    if is_mri_main || is_mri_cmp
+        st_tp = stateObjects[p].onScrollData.currentTpIndex
+        if st_tp >= 0
+            return (st_tp, true)
+        end
+        mri_tps = !isempty(mri_compare_tps) ? mri_compare_tps : get_mri_comparison_tps(current_tp_index[])
+        if !isempty(mri_tps)
+            slot = clamp(is_mri_main ? p : (p - 5), 1, length(mri_tps))
+            return (mri_tps[slot], true)
+        end
+        return (current_tp_index[], true)
+    elseif compare_mode[] && p in (5, 6, 7, 8, 9) && compare_right_tp[] >= 0
+        return (compare_right_tp[], false)
+    end
+    return (current_tp_index[], false)
+end
+
+"""
     reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::Vector{StateDataFields})
 
-Deletes a lesion: zeros its mask voxels, removes metadata from lesion_db, clears all caches,
-and pushes an UndoRecord so it can be restored with Ctrl+Z.
+Deletes a lesion on the active timepoint: snapshots & zeros its mask voxels, removes metadata
+from lesion_db, clears active-TP caches, and pushes an UndoRecord so Ctrl+Z restores it cleanly.
 """
 function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::Vector{StateDataFields})
     println("[DELETE] reactToDeleteLesion ENTERED, lesion_id=$(data.lesion_id)"); flush(stdout)
@@ -3184,6 +3207,8 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
         return
     end
     lid_str = string(lid)
+    active_tp = current_tp_index[]
+    is_ln_mode = lymph_node_validation_mode[]
 
     # Access LMW for lesion_db and autosave
     LMW = _get_lmw()
@@ -3199,45 +3224,69 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
     meta_backup = has_meta ? deepcopy(db_dict[lid_str]) : Dict{String, Any}("_display_name" => "Lesion $lid")
     display_name = get(meta_backup, "_display_name", "Lesion $lid")
 
-    println("[DELETE] Deleting lesion $lid ($display_name)..."); flush(stdout)
+    println("[DELETE] Deleting lesion $lid ($display_name) on TP $active_tp..."); flush(stdout)
     t_start = time()
 
-    # 1. Snapshot mask voxels from all timepoints for undo
+    # 1. Snapshot mask / anatomy voxels strictly from active_tp for undo
+    # (prevents colliding per-modality IDs across CT vs MRI TPs from being wiped together)
     mask_backups = Dict{Int, Vector{Tuple{CartesianIndex{3}, Int16}}}()
+    anat_backups = Dict{Int, Vector{Tuple{CartesianIndex{3}, Int16}}}()
     lock(_tp_cache_lock) do
-        for (tp_i, entry) in tp_data_cache
-            coords = findall(==(Int16(lid)), entry.mask_i16)
-            if !isempty(coords)
-                mask_backups[tp_i] = [(c, Int16(lid)) for c in coords]
+        if haskey(tp_data_cache, active_tp)
+            entry = tp_data_cache[active_tp]
+            if is_ln_mode
+                src_anat = entry.anat_i16 !== nothing ? entry.anat_i16 : entry.anatomy
+                if src_anat !== nothing
+                    coords = findall(==(lid), src_anat)
+                    if !isempty(coords)
+                        anat_backups[active_tp] = [(c, Int16(lid)) for c in coords]
+                    end
+                end
+            else
+                coords = findall(==(Int16(lid)), entry.mask_i16)
+                if !isempty(coords)
+                    mask_backups[active_tp] = [(c, Int16(lid)) for c in coords]
+                end
             end
         end
     end
 
-    # 2. Snapshot organ/segment mappings
+    # 2. Snapshot organ/segment mappings & cross-TP match groups for active_tp
     organ_backup = Dict{Int, String}()
     seg_backup = Dict{Int, String}()
-    for tp_i in keys(tp_data_cache)
-        if haskey(tp_organ_mapping, tp_i) && haskey(tp_organ_mapping[tp_i], lid)
-            organ_backup[tp_i] = tp_organ_mapping[tp_i][lid]
-        end
-        if haskey(tp_segment_names, tp_i) && haskey(tp_segment_names[tp_i], lid)
-            seg_backup[tp_i] = tp_segment_names[tp_i][lid]
-        end
+    if haskey(tp_organ_mapping, active_tp) && haskey(tp_organ_mapping[active_tp], lid)
+        organ_backup[active_tp] = tp_organ_mapping[active_tp][lid]
     end
-    global_organ_bak = haskey(global_organ_mapping[], lid) ? global_organ_mapping[][lid] : nothing
+    if haskey(tp_segment_names, active_tp) && haskey(tp_segment_names[active_tp], lid)
+        seg_backup[active_tp] = tp_segment_names[active_tp][lid]
+    end
+    global_organ_bak = (active_tp == 0 && haskey(global_organ_mapping[], lid)) ? global_organ_mapping[][lid] : nothing
+
+    node_name_del = get_node_name_for_tp(active_tp)
+    match_backup = Dict{Int, Vector{Tuple{String, Int, String}}}()
+    try
+        LA_pre = _get_la()
+        if LA_pre !== nothing && isdefined(LA_pre, :snapshot_match_groups_for_lesion)
+            match_backup = LA_pre.snapshot_match_groups_for_lesion(node_name_del, lid)
+        end
+    catch; end
 
     # 3. Build undo closure
     undo_fn = function()
-        _restore_deleted_lesion(lid, meta_backup, mask_backups, organ_backup, seg_backup, global_organ_bak, stateObjects)
+        _restore_deleted_lesion(
+            lid, meta_backup, mask_backups, organ_backup, seg_backup, global_organ_bak, stateObjects;
+            anat_backups=anat_backups, match_backup=match_backup, deleted_tp=active_tp
+        )
     end
     UndoStack.push_undo!(UndoStack.UndoRecord(
         "Delete $display_name", undo_fn, time()))
 
-    # 4. Zero mask voxels across all TPs in tp_data_cache
+    # 4. Zero mask / anatomy voxels strictly for active_tp in tp_data_cache
     lock(_tp_cache_lock) do
-        for (tp_i, entry) in tp_data_cache
+        if haskey(tp_data_cache, active_tp)
+            entry = tp_data_cache[active_tp]
             changed = false
-            if lymph_node_validation_mode[]
+            if is_ln_mode
                 if entry.anat_i16 !== nothing
                     for idx in findall(==(Int16(lid)), entry.anat_i16)
                         entry.anat_i16[idx] = Int16(0)
@@ -3251,7 +3300,7 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
                     end
                 end
                 if changed
-                    mark_tp_anatomy_dirty!(tp_i)
+                    mark_tp_anatomy_dirty!(active_tp)
                 end
             else
                 for idx in findall(==(Int16(lid)), entry.mask_i16)
@@ -3264,15 +3313,17 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
                     changed = true
                 end
                 if changed
-                    mark_tp_mask_dirty!(tp_i)
+                    mark_tp_mask_dirty!(active_tp)
                 end
             end
         end
     end
 
-    # 4b. Zero matching mask voxels directly in stateObjects onScrollData buffers
-    target_scr_names = lymph_node_validation_mode[] ? ("Anatomy",) : ("Mask", "manualModif", "segmentation", "mask")
+    # 4b. Zero matching mask voxels ONLY in panels displaying active_tp
+    target_scr_names = is_ln_mode ? ("Anatomy",) : ("Mask", "manualModif", "segmentation", "mask")
     for p in 1:length(stateObjects)
+        p_tp, _ = _panel_tp_and_unpermuted(stateObjects, p)
+        p_tp == active_tp || continue
         for scrDat in stateObjects[p].onScrollData.dataToScroll
             if scrDat.name in target_scr_names
                 try
@@ -3291,8 +3342,8 @@ function reactToDeleteLesion(data::MakieEvents.DeleteLesionEvent, stateObjects::
         db_ref[] = new_db  # triggers Observable listeners
     end
 
-    # 6. Invalidate all caches referencing this lesion
-    _invalidate_lesion_caches(lid)
+    # 6. Invalidate caches referencing this lesion on active_tp
+    _invalidate_lesion_caches(lid; active_tp=active_tp)
 
     # 7. Remove from UI dropdown list (selecting previous lesion in queue)
     ui_next_lid::Union{Nothing, Int} = nothing
@@ -3398,36 +3449,46 @@ end
 
 Clears all caches that might reference the given lesion ID.
 """
-function _invalidate_lesion_caches(lid::Int)
-    # Clear all mask ID caches (they'll repopulate on next scan)
+function _invalidate_lesion_caches(lid::Int; active_tp::Union{Int, Nothing}=nothing)
+    # Clear mask ID & per-lesion metric caches (scoped to active_tp when provided)
     try
         LMW = _get_lmw()
         if LMW !== nothing
-            try empty!(getfield(LMW, :_MASK_IDS_CACHE)) catch; end
-            # Remove volume cache entries for this lid
+            try
+                m_cache = getfield(LMW, :_MASK_IDS_CACHE)
+                if active_tp === nothing
+                    empty!(m_cache)
+                else
+                    delete!(m_cache, active_tp)
+                end
+            catch; end
             try
                 vc = getfield(LMW, :_volume_cache)
                 for key in collect(keys(vc))
-                    _, l = key
-                    l == lid && delete!(vc, key)
+                    tp_k, l = key
+                    (l == lid && (active_tp === nothing || tp_k == active_tp)) && delete!(vc, key)
                 end
             catch; end
-            # Remove organ classification cache
             try
                 oc = getfield(LMW, :_organ_classification_cache)
                 for key in collect(keys(oc))
-                    _, l = key
-                    l == lid && delete!(oc, key)
+                    tp_k, l = key
+                    (l == lid && (active_tp === nothing || tp_k == active_tp)) && delete!(oc, key)
                 end
             catch; end
-            # Clear cached lesion IDs
-            try empty!(getfield(LMW, :_cached_lesion_ids)) catch; end
-            # Clear SUV cache
+            try
+                cid_cache = getfield(LMW, :_cached_lesion_ids)
+                if active_tp === nothing
+                    empty!(cid_cache)
+                else
+                    delete!(cid_cache, active_tp)
+                end
+            catch; end
             try
                 sc = getfield(LMW, :_lesion_suv_cache)
                 for key in collect(keys(sc))
-                    _, l = key
-                    l == lid && delete!(sc, key)
+                    tp_k, l = key
+                    (l == lid && (active_tp === nothing || tp_k == active_tp)) && delete!(sc, key)
                 end
             catch; end
         end
@@ -3436,44 +3497,59 @@ function _invalidate_lesion_caches(lid::Int)
     # Clear centroids cache
     for key in collect(keys(lesion_centroids_cache))
         if key isa Tuple && length(key) >= 2 && last(key) == lid
-            delete!(lesion_centroids_cache, key)
-        elseif key == lid
+            if active_tp === nothing || first(key) == active_tp || first(key) == get_node_name_for_tp(active_tp)
+                delete!(lesion_centroids_cache, key)
+            end
+        elseif key == lid && (active_tp === nothing || active_tp == current_tp_index[])
             delete!(lesion_centroids_cache, key)
         end
     end
     # Clear bone subsegments cache
     for key in collect(keys(bone_subsegments_cache))
         if key isa Tuple && any(x -> x isa Int && x == lid, key)
-            delete!(bone_subsegments_cache, key)
+            if active_tp === nothing || first(key) == active_tp || first(key) == get_node_name_for_tp(active_tp)
+                delete!(bone_subsegments_cache, key)
+            end
         end
     end
-    # Remove from organ/segment mappings
-    for (tp_i, mapping) in tp_organ_mapping
-        delete!(mapping, lid)
+    # Remove from organ/segment mappings (only active_tp when scoped)
+    if active_tp === nothing
+        for (_, mapping) in tp_organ_mapping
+            delete!(mapping, lid)
+        end
+        for (_, mapping) in tp_segment_names
+            delete!(mapping, lid)
+        end
+        haskey(global_organ_mapping[], lid) && delete!(global_organ_mapping[], lid)
+    else
+        haskey(tp_organ_mapping, active_tp) && delete!(tp_organ_mapping[active_tp], lid)
+        haskey(tp_segment_names, active_tp) && delete!(tp_segment_names[active_tp], lid)
+        if active_tp == 0 && haskey(global_organ_mapping[], lid)
+            delete!(global_organ_mapping[], lid)
+        end
     end
-    for (tp_i, mapping) in tp_segment_names
-        delete!(mapping, lid)
-    end
-    haskey(global_organ_mapping[], lid) && delete!(global_organ_mapping[], lid)
     # Clear AI backups
     for key in collect(keys(_ai_mask_backups))
-        _, l = key
-        l == lid && delete!(_ai_mask_backups, key)
+        tp_k, l = key
+        (l == lid && (active_tp === nothing || tp_k == active_tp)) && delete!(_ai_mask_backups, key)
     end
     for key in collect(keys(_ai_anatomy_backups))
-        _, l = key
-        l == lid && delete!(_ai_anatomy_backups, key)
+        tp_k, l = key
+        (l == lid && (active_tp === nothing || tp_k == active_tp)) && delete!(_ai_anatomy_backups, key)
     end
 end
 
 """
     _restore_deleted_lesion(...)
 
-Undo function: restores a previously deleted lesion's metadata, mask voxels, and mappings.
+Undo function: restores a previously deleted lesion's metadata, mask/anatomy voxels, match groups, and panel overlays.
 """
 function _restore_deleted_lesion(lid::Int, meta_backup::Dict, mask_backups::Dict,
                                   organ_backup::Dict, seg_backup::Dict,
-                                  global_organ_bak, stateObjects::Vector{StateDataFields})
+                                  global_organ_bak, stateObjects::Vector{StateDataFields};
+                                  anat_backups::Dict=Dict{Int, Vector{Tuple{CartesianIndex{3}, Int16}}}(),
+                                  match_backup::Dict=Dict{Int, Vector{Tuple{String, Int, String}}}(),
+                                  deleted_tp::Union{Int, Nothing}=nothing)
     lid_str = string(lid)
     println("[UNDO] Restoring lesion $lid..."); flush(stdout)
 
@@ -3496,7 +3572,8 @@ function _restore_deleted_lesion(lid::Int, meta_backup::Dict, mask_backups::Dict
     new_db[lid_str] = meta_backup
     db_ref[] = new_db
 
-    # 2. Restore mask voxels
+    # 2. Restore mask & anatomy voxels
+    restored_tps = Set{Int}()
     lock(_tp_cache_lock) do
         for (tp_i, coords_vals) in mask_backups
             if haskey(tp_data_cache, tp_i)
@@ -3510,11 +3587,27 @@ function _restore_deleted_lesion(lid::Int, meta_backup::Dict, mask_backups::Dict
                     end
                 end
                 mark_tp_mask_dirty!(tp_i)
+                push!(restored_tps, tp_i)
+            end
+        end
+        for (tp_i, coords_vals) in anat_backups
+            if haskey(tp_data_cache, tp_i)
+                entry = tp_data_cache[tp_i]
+                for (c, v) in coords_vals
+                    if entry.anat_i16 !== nothing
+                        entry.anat_i16[c] = v
+                    end
+                    if entry.anatomy !== nothing && entry.anatomy !== entry.anat_i16
+                        entry.anatomy[c] = eltype(entry.anatomy)(v)
+                    end
+                end
+                mark_tp_anatomy_dirty!(tp_i)
+                push!(restored_tps, tp_i)
             end
         end
     end
 
-    # 3. Restore organ/segment mappings
+    # 3. Restore organ/segment mappings & match groups
     for (tp_i, name) in organ_backup
         haskey(tp_organ_mapping, tp_i) || (tp_organ_mapping[tp_i] = Dict{Int,String}())
         tp_organ_mapping[tp_i][lid] = name
@@ -3526,9 +3619,19 @@ function _restore_deleted_lesion(lid::Int, meta_backup::Dict, mask_backups::Dict
     if global_organ_bak !== nothing
         global_organ_mapping[][lid] = global_organ_bak
     end
+    if !isempty(match_backup)
+        try
+            LA = _get_la()
+            if LA !== nothing && isdefined(LA, :restore_match_groups!)
+                LA.restore_match_groups!(match_backup)
+            end
+        catch e
+            @warn "[UNDO] Failed to restore match groups: $e"
+        end
+    end
 
     # 4. Invalidate caches (will repopulate on access)
-    _invalidate_lesion_caches(lid)
+    _invalidate_lesion_caches(lid; active_tp=deleted_tp)
 
     # 5. Trigger autosave
     try
@@ -3545,12 +3648,16 @@ function _restore_deleted_lesion(lid::Int, meta_backup::Dict, mask_backups::Dict
         @warn "[UNDO] add_or_restore_lesion_in_ui failed: $e"
     end
 
-    # 5c. Reload panel data from tp_data_cache to ensure dataToScroll is restored
+    # 5c. Reload ONLY panels showing a restored TP (preserving each panel's TP, layout, and slice!)
     for p in 1:min(length(stateObjects), 10)
-        panel_tp = (compare_mode[] && p in (5, 6, 7, 8, 9)) ? compare_right_tp[] : current_tp_index[]
+        panel_tp, force_unperm = _panel_tp_and_unpermuted(stateObjects, p)
+        (panel_tp in restored_tps) || continue
         if haskey(tp_data_cache, panel_tp)
             try
-                _load_tp_from_entry!(stateObjects, tp_data_cache[panel_tp], p)
+                prev_slice = stateObjects[p].currentDisplayedSlice
+                _load_tp_from_entry!(stateObjects, tp_data_cache[panel_tp], p; force_unpermuted=force_unperm, tp_override=panel_tp)
+                max_sl = max(1, Int(stateObjects[p].onScrollData.slicesNumber))
+                stateObjects[p].currentDisplayedSlice = clamp(prev_slice, 1, max_sl)
             catch; end
         end
     end
@@ -4053,31 +4160,37 @@ function reactToSyncLesion(data::SyncLesionEvent, stateObjects::Vector{StateData
     end
 
     for (idx, stateObject) in enumerate(stateObjects)
+        is_mri_main_panel = mri_main_multimodal_mode[] && idx in (1, 2, 3, 4)
         is_mri_cmp_panel = mri_compare_mode[] && idx in (6, 7, 8, 9)
+        is_mri_panel = is_mri_main_panel || is_mri_cmp_panel
         is_right = (compare_mode[] && idx in (5, 6, 7, 8, 9)) || is_mri_cmp_panel
-        panel_tp = if is_mri_cmp_panel
+        panel_tp = if is_mri_panel
             stateObject.onScrollData.currentTpIndex >= 0 ? stateObject.onScrollData.currentTpIndex : current_tp_index[]
         elseif is_right
             compare_right_tp[]
         else
             current_tp_index[]
         end
-        panel_all_ids = if is_mri_cmp_panel && data.lesion_id > 0 && panel_tp != current_tp_index[]
+        panel_all_ids = if is_mri_panel && data.lesion_id > 0 && panel_tp != current_tp_index[]
             try
                 left_node = get_node_name_for_tp(current_tp_index[])
                 p_node = get_node_name_for_tp(panel_tp)
                 match_mod = _get_la()
-                match_mod !== nothing ? match_mod.find_cross_tp_lesion(left_node, data.lesion_id, p_node) : Int[]
+                if match_mod !== nothing && !isempty(match_mod.get_match_groups())
+                    match_mod.find_cross_tp_lesion(left_node, data.lesion_id, p_node)
+                else
+                    Int[data.lesion_id]
+                end
             catch
                 Int[]
             end
-        elseif is_mri_cmp_panel && panel_tp == current_tp_index[]
+        elseif is_mri_panel && panel_tp == current_tp_index[]
             data.lesion_id > 0 ? Int[data.lesion_id] : Int[]
         else
             panel5_all_ids
         end
         panel_matched_lid = isempty(panel_all_ids) ? 0 : panel_all_ids[1]
-        target_id = lymph_node_validation_mode[] ? data.lesion_id : (is_right ? panel_matched_lid : data.lesion_id)
+        target_id = lymph_node_validation_mode[] ? data.lesion_id : ((is_right || is_mri_main_panel) ? panel_matched_lid : data.lesion_id)
         for textSpec in stateObject.mainForDisplayObjects.listOfTextSpecifications
             if lymph_node_validation_mode[]
                 if textSpec.name == "Anatomy"
@@ -4186,16 +4299,18 @@ function reactToSyncLesion(data::SyncLesionEvent, stateObjects::Vector{StateData
             if stateObject.calcDimsStruct.mainQuadVertSize <= 0 || all(iszero, stateObject.calcDimsStruct.mainImageQuadVert)
                 continue
             end
+            is_mri_main_p = mri_main_multimodal_mode[] && panel_idx in (1, 2, 3, 4)
             is_mri_cmp_p = mri_compare_mode[] && panel_idx in (6, 7, 8, 9)
+            is_mri_p = is_mri_main_p || is_mri_cmp_p
             is_right_tp = (compare_mode[] && panel_idx in (5, 6, 7, 8, 9)) || is_mri_cmp_p
-            panel_tp = if is_mri_cmp_p
+            panel_tp = if is_mri_p
                 stateObject.onScrollData.currentTpIndex >= 0 ? stateObject.onScrollData.currentTpIndex : current_tp_index[]
             elseif is_right_tp
                 compare_right_tp[]
             else
                 current_tp_index[]
             end
-            panel_lid = if is_mri_cmp_p && data.lesion_id > 0 && panel_tp != current_tp_index[]
+            panel_lid = if is_mri_p && data.lesion_id > 0 && panel_tp != current_tp_index[]
                 try
                     left_node = get_node_name_for_tp(current_tp_index[])
                     p_node = get_node_name_for_tp(panel_tp)
@@ -4205,7 +4320,7 @@ function reactToSyncLesion(data::SyncLesionEvent, stateObjects::Vector{StateData
                 catch
                     0
                 end
-            elseif is_mri_cmp_p
+            elseif is_mri_p
                 data.lesion_id
             elseif is_right_tp
                 panel5_lesion_id
@@ -4223,7 +4338,7 @@ function reactToSyncLesion(data::SyncLesionEvent, stateObjects::Vector{StateData
                 catch e
                     (CartesianIndex{3}[], CartesianIndex{3}[])
                 end
-                panel_idx_mapped = (is_mri_cmp_p) ? 1 : (panel_idx > 5 ? panel_idx - 5 : panel_idx)
+                panel_idx_mapped = is_mri_p ? 1 : (panel_idx > 5 ? panel_idx - 5 : panel_idx)
                 surf_indices = if panel_idx_mapped == 3  # Sagittal (Y, Z, X)
                     [CartesianIndex(I[2], I[3], I[1]) for I in panel_surf_pts]
                 elseif panel_idx_mapped == 4  # Coronal (X, Z, Y)
@@ -5805,6 +5920,8 @@ function invalidate_and_recompute_lesion_metrics_async!(lesion_id::Int, tp_idx::
                     end
                     tp_i, lid_i = ready_key
                     ln_mode_i, mvol_i = pop!(_async_suv_pending, ready_key)
+                    # Guarantee cached SUV/volume metrics are fresh for the final settled mask
+                    try invalidate_suv_for_lesion(lid_i, tp_i) catch; end
                     t_cache = ln_mode_i ? ln_centroids_cache : lesion_centroids_cache
 
                     centroid_found = false
@@ -5879,6 +5996,10 @@ function invalidate_and_recompute_lesion_metrics_async!(lesion_id::Int, tp_idx::
                             @debug "Async organ heat propagation: $err"
                         end
                     end
+                    # Notify metadata window to recompute and apply SUV / volume metrics for the modified lesion
+                    try
+                        lesion_metrics_updated[] = (tp_i, lid_i)
+                    catch; end
                 end
             finally
                 _async_suv_worker_running[] = false
@@ -5889,6 +6010,7 @@ end
 const global_bone_atlas = Ref{Any}(nothing)
 const global_organ_mapping = Ref{Dict{Int,String}}(Dict{Int,String}())  # lesion_id -> TS organ name (from map_lesions_to_organs)
 const organ_mapping_updated = Observable(Tuple{Int,String}((0, "")))  # fires (lesion_id, organ_name) after paint-based mapping
+const lesion_metrics_updated = Observable(Tuple{Int,Int}((0, -1)))  # fires (tp_idx, lesion_id) after mask modification debounces
 const current_tp_index = Ref(0)
 const tp_labels = Dict{Int, String}()  # tp_index -> display label (e.g. "PET TP0")
 const tp_descriptions = Dict{Int, String}() # tp_index -> radiological description (German)
@@ -5919,7 +6041,7 @@ const tp_organ_mapping = Dict{Int, Dict{Int, String}}()
 export tp_data_cache, _tp_cache_lock, _hdf5_io_lock, bone_subsegments_cache, lesion_centroids_cache, global_bone_atlas, global_organ_mapping, current_tp_index, tp_labels, tp_descriptions, tp_english_descriptions
 export _m2_crosshair_sync, compare_mode, compare_right_tp, tp_switched, get_node_name_for_tp, tp_node_names, _m2_reference_tp
 export pet_volumes_cache, global_ts_atlas, global_ts_names, patient_id, h5_path_ref, tp_modalities, volume_z_size, anatomy_labels_cache, tp_segment_names, tp_organ_mapping
-export organ_mapping_updated
+export organ_mapping_updated, lesion_metrics_updated
 
 const _ai_mask_backups = Dict{Tuple{Int, Int}, Any}()  # (tp_idx, lesion_id) -> original mask voxels
 const _ai_anatomy_backups = Dict{Tuple{Int, Int}, Any}()  # (tp_idx, anat_id) -> original anatomy voxels

@@ -262,6 +262,112 @@ function _set_menu_selection_string!(menu::Makie.Menu, val::Union{AbstractString
 end
 export current_has_expert_edits, current_seg_origin, mark_expert_correction!, mark_prompt_segmentation!, mark_reverted_to_ai!, request_autosave, get_lesion_has_expert_edits, get_lesion_segmentation_origin, _current_user
 
+"""
+    _format_lesion_display_name(lid, base_anat, side="") -> (clean_organ, full_name, display_name)
+
+Format a canonical display name `"\$lid: \$full_name"` from `base_anat` and optional `side`,
+ignoring placeholder sides (`""`, `"None"`, `"NA"`, `"N/A"`) and avoiding duplicated `(Left)`/`(Right)` tokens.
+"""
+function _format_lesion_display_name(lid::Int, base_anat::AbstractString, side::AbstractString="")::Tuple{String, String, String}
+    raw_clean = strip(replace(string(base_anat), r"\s*\(UBERON\)\s*" => ""))
+    isempty(raw_clean) && return ("", "", string(lid))
+    clean_name = titlecase(replace(raw_clean, "_" => " "))
+    s = strip(string(side))
+    s_lc = lowercase(s)
+    has_valid_side = !isempty(s) && !(s_lc in ("none", "na", "n/a"))
+    full_name = if has_valid_side
+        if occursin(r"\s*\((Left|Right)\)\s*$"i, clean_name)
+            s_lc in ("left", "right") ? replace(clean_name, r"\s*\((Left|Right)\)\s*$"i => " ($(titlecase(s)))") : clean_name
+        elseif startswith(lowercase(clean_name), s_lc * " ") || occursin(" " * s_lc * " ", " " * lowercase(clean_name) * " ")
+            clean_name
+        else
+            "$(titlecase(s)) $clean_name"
+        end
+    else
+        clean_name
+    end
+    return (clean_name, full_name, "$lid: $full_name")
+end
+
+"""Check whether `base_anat` is anatomically consistent with `loc` / `lesion_type`."""
+function _is_anatomy_compatible_with_location(base_anat::AbstractString, loc::AbstractString, lesion_type::AbstractString="")::Bool
+    ba = lowercase(strip(string(base_anat)))
+    (isempty(ba) || ba in ("unknown", "(select)", "(none)", "lesion")) && return false
+    l = lowercase(strip(string(loc)))
+    lt = lowercase(strip(string(lesion_type)))
+
+    is_ln_ba = any(k -> occursin(k, ba), (
+        "lymph", "node", "obturator", "inguinal", "axillary", "para-aortic", "paraaortic",
+        "mediastin", "supraclavicular", "paratracheal", "subcarinal", "retropharyngeal",
+        "paracardial", "splenic hilum", "celiac", "rotter", "hilar"
+    ))
+    is_prostate_ba = occursin("prostate", ba) || occursin("seminal", ba) || occursin("urethra", ba)
+    is_bone_ba = !is_ln_ba && any(k -> occursin(k, ba), (
+        "bone", "vertebra", "rib", "femur", "pelvis", "pelvic", "sacr", "stern",
+        "clavic", "scapul", "humer", "skull", "calvarium", "mandible", "coccyx",
+        "tibia", "fibula", "radius", "ulna", "skeleton", "hip bone", "innominate", "iliac bone"
+    ))
+
+    if occursin("lymph node", l) || lt == "lymph node meta"
+        return is_ln_ba || occursin("iliac", ba)
+    elseif occursin("prostate", l) || lt == "prostate"
+        return is_prostate_ba
+    elseif occursin("skeleton", l) || lt == "bone meta"
+        return is_bone_ba
+    elseif occursin("urinary bladder", l)
+        return occursin("bladder", ba)
+    elseif occursin("adrenal", l)
+        return occursin("adrenal", ba)
+    elseif occursin("lacrimal", l)
+        return occursin("lacrimal", ba)
+    elseif occursin("salivary", l)
+        return occursin("salivary", ba) || occursin("parotid", ba) || occursin("submandibular", ba) || occursin("sublingual", ba)
+    elseif occursin("seminal vesicle", l)
+        return occursin("seminal", ba)
+    elseif occursin("breast", l)
+        return occursin("breast", ba) || occursin("mammary", ba)
+    elseif occursin("solid organ", l) || lt == "organ meta" || occursin("soft tissue", l)
+        return !is_prostate_ba && !is_ln_ba && !is_bone_ba
+    end
+    return true
+end
+
+@inline function _is_generic_location_anatomy(base_anat::AbstractString)::Bool
+    return lowercase(strip(string(base_anat))) in (
+        "", "pelvic lymph node", "distant lymph node", "axillary lymph node",
+        "axial skeleton", "appendicular skeleton", "solid organ", "soft tissue",
+        "neural ganglion", "lymph node", "prostate gland"
+    )
+end
+
+"""Derive a clean fallback anatomy label when `Anatomic Location` / `LesionType` changes away from a conflicting organ."""
+function _fallback_anatomy_from_location(loc::AbstractString, subloc::AbstractString="", detail_struct::AbstractString="")::String
+    det = strip(string(detail_struct))
+    if !isempty(det) && _is_anatomy_compatible_with_location(det, loc, "")
+        return det
+    end
+    ll = lowercase(strip(string(loc)))
+    sl = strip(string(subloc))
+    sl_lc = lowercase(sl)
+    if occursin("lymph", ll) && !isempty(sl) && !startswith(sl_lc, "n/a") &&
+       _is_anatomy_compatible_with_location(sl, loc, "Lymph Node Meta") &&
+       !(sl_lc in ("- select -", "lymph node hilum", "intranodal cortex (asymmetric gradient)",
+                   "ipsilateral regional drainage", "contralateral regional drainage"))
+        sl_clean = strip(replace(sl, r"\s*\([^)]*\)\s*$" => ""))
+        if !isempty(sl_clean)
+            return (occursin("lymph", lowercase(sl_clean)) || occursin("node", lowercase(sl_clean))) ? sl_clean : "$(sl_clean) Lymph Node"
+        end
+    end
+    if occursin("solid organ", ll)
+        return "Solid Organ"
+    elseif occursin("soft tissue", ll)
+        return "Soft Tissue"
+    elseif occursin("neural ganglion", ll)
+        return "Neural Ganglion"
+    end
+    return strip(replace(string(loc), r"\s*\([^)]*\)\s*$" => ""))
+end
+
 # ─── Paths ────────────────────────────────────────────────────────────────────
 function _find_metadata_data_file(filename::String)::String
     app_root = dirname(Sys.BINDIR)
@@ -7655,9 +7761,17 @@ function create_metadata_window(
                     return "$sid: $d_name"
                 end
                 d_name = ""
+                is_mri_tp_cur = uppercase(get(_MEH.tp_modalities, tp, "")) in ("T2", "MRI", "MR", "T1", "ADC", "DWI", "DCE", "DYNAMIC", "PROSTATE")
+                lid_data_tp = get(db, string(sid), Dict{String,Any}())
+                if !is_mri_tp_cur && get(lid_data_tp, "_user_edited_anatomy", false) in (true, "true", 1, "1")
+                    saved_ua = strip(string(get(lid_data_tp, "BaseAnatomy", "")))
+                    if !isempty(saved_ua) && !(lowercase(saved_ua) in ("unknown", "(select)", "(none)"))
+                        _, d_name, _ = _format_lesion_display_name(sid, saved_ua, get(lid_data_tp, "BaseAnatomySide", ""))
+                    end
+                end
                 
                 # 1. Try seg_names, but skip generic placeholders
-                if haskey(seg_names, sid) && !isempty(seg_names[sid])
+                if isempty(d_name) && haskey(seg_names, sid) && !isempty(seg_names[sid])
                     sn = seg_names[sid]
                     lc_sn = lowercase(strip(sn))
                     if !startswith(lc_sn, "unknown_") && !occursin("unknown_", lc_sn) && !startswith(lc_sn, "segment") && !startswith(lc_sn, "artificial_") && !occursin("postprocessed", lc_sn)
@@ -10388,6 +10502,8 @@ function create_metadata_window(
         trigger_autosave()
     end
 
+    local _sync_active_lesion_anatomy_name!, _maybe_sync_anatomy_from_location!
+
     # Auto-defaults and presets on lesion type change
     on(btn_type_prostate.clicks) do _
         update_type_buttons("Prostate")
@@ -10401,6 +10517,7 @@ function create_metadata_window(
             _set_menu_selection_string!(field_widgets["Macroscopic Pattern"], "Solitary / Isolated Focus")
         end
         update_dynamic_visibility!("Prostate")
+        _maybe_sync_anatomy_from_location!(preferred_type="Prostate")
         trigger_autosave()
     end
     
@@ -10422,6 +10539,7 @@ function create_metadata_window(
             end
         end
         update_dynamic_visibility!("Bone Meta")
+        _maybe_sync_anatomy_from_location!(preferred_type="Bone Meta")
         trigger_autosave()
     end
     
@@ -10431,6 +10549,7 @@ function create_metadata_window(
             _set_menu_selection_string!(field_widgets["Anatomic Location"], "Solid Organ / Viscera")
         end
         update_dynamic_visibility!("Organ Meta")
+        _maybe_sync_anatomy_from_location!(preferred_type="Organ Meta")
         trigger_autosave()
     end
     
@@ -10440,6 +10559,7 @@ function create_metadata_window(
             _set_menu_selection_string!(field_widgets["Anatomic Location"], "Pelvic Lymph Node")
         end
         update_dynamic_visibility!("Lymph Node Meta")
+        _maybe_sync_anatomy_from_location!(preferred_type="Lymph Node Meta")
         trigger_autosave()
     end
 
@@ -11048,6 +11168,122 @@ function create_metadata_window(
     _last_snapshot = Ref{Any}(nothing)  # holds (id, state, global_state, tp_idx, skip_dict)
     _user_edited_anatomy = Ref(false)   # true when user manually changed BaseAnatomy dropdown
 
+    function _sync_active_lesion_anatomy_name!(lid::Int, base_val::AbstractString, side_val::AbstractString;
+                                               user_edited::Bool=true, sync_db::Bool=true, update_organ_map::Bool=true)
+        lid <= 0 && return ""
+        clean_name, full_name, new_display = _format_lesion_display_name(lid, base_val, side_val)
+        isempty(clean_name) && return ""
+
+        tp_idx = try _MEH.current_tp_index[] catch; 0 end
+        is_mri_tp_cur = try
+            uppercase(get(_MEH.tp_modalities, tp_idx, "")) in ("T2", "MRI", "MR", "T1", "ADC", "DWI", "DCE", "DYNAMIC", "PROSTATE")
+        catch
+            false
+        end
+        if update_organ_map
+            target_om = get!(_MEH.tp_organ_mapping, tp_idx, Dict{Int, String}())
+            target_om[lid] = clean_name
+            if !is_mri_tp_cur && (tp_idx == 0 || !haskey(_MEH.global_organ_mapping[], lid))
+                _MEH.global_organ_mapping[][lid] = clean_name
+            end
+        end
+        target_sn = get!(_MEH.tp_segment_names, tp_idx, Dict{Int, String}())
+        target_sn[lid] = full_name
+
+        curr_opts = copy(lesion_ids[])
+        idx = findfirst(opt -> parse_lesion_id(opt) == lid, curr_opts)
+        if idx !== nothing && (curr_opts[idx] != new_display || active_lesion_id[] != new_display || string(les_menu.selection[]) != new_display)
+            curr_opts[idx] = new_display
+            is_syncing_selection[] = true
+            try
+                lesion_ids[] = curr_opts
+                if les_menu.options[] != curr_opts
+                    les_menu.options[] = curr_opts
+                end
+                les_menu.i_selected[] = idx
+                les_menu.selection[] = new_display
+                if active_lesion_id[] != new_display
+                    _skip_apply_state[] = true
+                    active_lesion_id[] = new_display
+                end
+                active_lesion_display[] = new_display
+            finally
+                is_syncing_selection[] = false
+            end
+        end
+
+        if sync_db
+            db = copy(lesion_db[])
+            can_k = string(lid)
+            entry = (haskey(db, can_k) && db[can_k] isa AbstractDict) ? copy(db[can_k]) : Dict{String, Any}()
+            changed_db = get(entry, "_display_name", "") != new_display ||
+                         get(entry, "BaseAnatomy", "") != String(base_val) ||
+                         (user_edited && get(entry, "_user_edited_anatomy", false) != true)
+            if changed_db
+                entry["_display_name"] = new_display
+                entry["BaseAnatomy"] = String(base_val)
+                s_clean = strip(String(side_val))
+                isempty(s_clean) || (entry["BaseAnatomySide"] = String(side_val))
+                user_edited && (entry["_user_edited_anatomy"] = true)
+                db[can_k] = entry
+                _is_autosaving[] = true
+                try
+                    lesion_db[] = db
+                finally
+                    _is_autosaving[] = false
+                end
+            end
+        end
+        return new_display
+    end
+
+    function _maybe_sync_anatomy_from_location!(; preferred_type::String="")
+        (_is_applying_state[] || _is_switching_case[]) && return
+        cur_id_str = active_lesion_id[]
+        lid = parse_lesion_id(cur_id_str)
+        (lid === nothing || lid <= 0) && return
+
+        ba_sel = menu_base_anat.selection[]
+        cur_ba = ba_sel === nothing ? "" : strip(string(ba_sel))
+        side_sel = menu_side.selection[]
+        cur_side = side_sel === nothing ? "" : strip(string(side_sel))
+        loc_val = (haskey(field_widgets, "Anatomic Location") && field_widgets["Anatomic Location"] isa Menu && field_widgets["Anatomic Location"].selection[] !== nothing) ?
+            strip(string(field_widgets["Anatomic Location"].selection[])) : ""
+        subloc_val = (haskey(field_widgets, "Anatomical Sublocation") && field_widgets["Anatomical Sublocation"] isa Menu && field_widgets["Anatomical Sublocation"].selection[] !== nothing) ?
+            strip(string(field_widgets["Anatomical Sublocation"].selection[])) : ""
+        ltype_val = !isempty(preferred_type) ? preferred_type : (active_lesion_type[] === nothing ? "" : string(active_lesion_type[]))
+        ltype_val == "Technical Artifact" && return
+
+        detail_struct = ""
+        n_det = try anat_active_count[] catch; 0 end
+        for i in 1:min(n_det, length(anat_struct_menus))
+            r_det = anat_rel_menus[i].selection[]
+            r_det_lc = r_det === nothing ? "" : lowercase(strip(string(r_det)))
+            (isempty(r_det_lc) || r_det_lc == "inside / contained in") || continue
+            s_det = anat_struct_menus[i].selection[]
+            s_det_str = s_det === nothing ? "" : strip(string(s_det))
+            if !isempty(s_det_str) && !(lowercase(s_det_str) in ("(none)", "- select -"))
+                detail_struct = s_det_str
+                break
+            end
+        end
+
+        compatible = _is_anatomy_compatible_with_location(cur_ba, loc_val, ltype_val)
+        candidate_ba = _fallback_anatomy_from_location(loc_val, subloc_val, detail_struct)
+
+        if (!compatible || _is_generic_location_anatomy(cur_ba)) && !isempty(candidate_ba) &&
+           lowercase(strip(candidate_ba)) != lowercase(strip(cur_ba))
+            _set_menu_selection_string!(menu_base_anat, candidate_ba; all_opts = ba_all_opts)
+        elseif compatible && !isempty(cur_ba)
+            # Heal stale dropdown name (e.g. "20: Prostate Gland") when BaseAnatomy is already Axillary Node
+            _, _, expected_disp = _format_lesion_display_name(lid, cur_ba, cur_side)
+            cur_clean = replace(cur_id_str, Regex("^$(lid):\\s*") => "")
+            if cur_id_str != expected_disp && !_is_anatomy_compatible_with_location(cur_clean, loc_val, ltype_val)
+                _sync_active_lesion_anatomy_name!(lid, cur_ba, cur_side; user_edited=true)
+            end
+        end
+    end
+
     function _flush_lesion!(lid::Int)
         (lid <= 0 || _is_applying_state[] || _apply_state_failed[]) && return
         canonical_key = string(lid)
@@ -11319,6 +11555,234 @@ function create_metadata_window(
         finally
             _is_applying_state[] = false
             is_syncing_selection[] = false
+        end
+    end
+
+    """
+        _recompute_and_apply_lesion_metrics!(cur_lid, cur_tp, cur_data, cur_lesion_type, cur_radioligand, cur_cv; force_overwrite=false)
+
+    Asynchronously compute SUVmax/mean/peak, background comparison, PROMISE quantitative category,
+    and volume/match metrics for `cur_lid` at `cur_tp`, updating UI widgets (when still active)
+    and persisting metrics into `lesion_db[]`.
+    """
+    function _recompute_and_apply_lesion_metrics!(cur_lid::Int, cur_tp::Int, cur_data::AbstractDict,
+                                                cur_lesion_type::AbstractString, cur_radioligand::AbstractString,
+                                                cur_cv::Bool; force_overwrite::Bool=false)
+        cur_lid <= 0 && return
+        Threads.@spawn begin
+            try
+                if force_overwrite
+                    cache_key_f = (cur_tp, cur_lid)
+                    delete!(_lesion_suv_metrics_cache, cache_key_f)
+                    delete!(_lesion_suv_cache, cache_key_f)
+                    delete!(_volume_cache, cache_key_f)
+                end
+
+                has_pet_tp = let (pv_chk, _) = _get_tp_pet_and_mask(cur_tp)
+                    pv_chk !== nothing
+                end
+
+                # 1. Auto-compute SUV metrics (per lesion, across all mask voxels)
+                suv_metrics = get_lesion_suv_metrics(cur_lid, cur_tp)
+                suv_max_val = suv_metrics.max
+                suv_mean_val = suv_metrics.mean
+                suv_peak_val = suv_metrics.peak
+
+                suv_str = ""
+                try
+                    cache_key = (cur_tp, cur_lid)
+                    suv_str = get(_lesion_suv_cache, cache_key, "")
+                    if isempty(suv_str)
+                        suv_str = compute_lesion_suv_string(cur_lid, cur_tp)
+                        if !isempty(suv_str)
+                            _lesion_suv_cache[cache_key] = suv_str
+                        end
+                    end
+                catch e
+                    @warn "Auto-SUV computation failed for lesion $cur_lid: $e"
+                end
+
+                # 2. Auto-compute PROMISE score and SUV comparison against background organs
+                cmp_str = ""
+                try
+                    if suv_max_val > 0
+                        bg = get_background_suvs(cur_tp)
+                        cmp_str = compute_suv_comparison_string(suv_max_val, bg)
+                    end
+                catch e
+                    @warn "PROMISE auto-computation failed: $e"
+                end
+
+                # 3. Auto-fill SUV Quantitative Metrics & References
+                best_opt = nothing
+                try
+                    if suv_max_val > 0
+                        bg = get_background_suvs(cur_tp)
+                        q_blood   = get(bg, "blood", 0.0f0)
+                        q_liver   = get(bg, "liver", 0.0f0)
+                        q_parotid = get(bg, "parotid", 0.0f0)
+
+                        if suv_peak_val >= q_parotid && q_parotid > 0
+                            best_opt = "SUVpeak > Parotid SUVmean (PROMISE = 3)"
+                        elseif suv_peak_val >= q_liver && q_liver > 0
+                            best_opt = "SUVpeak > Liver SUVmean (PROMISE ≥ 2)"
+                        elseif suv_peak_val >= q_blood && q_blood > 0
+                            best_opt = "SUVpeak > Blood Pool SUVmean (PSMA Avid)"
+                        elseif q_blood > 0 && suv_peak_val < q_blood
+                            best_opt = "SUVpeak < Blood Pool SUVmean (PSMA Cold)"
+                        end
+                        if suv_max_val > 12.0
+                            best_opt = "SUVmax > 12 (Definite Primary)"
+                        end
+                        if q_liver > 0 && suv_max_val / q_liver > 2.5
+                            best_opt = something(best_opt, "Lesion-to-Background Ratio (LBR) > 2.5")
+                        end
+                        if cur_radioligand == "18F-PSMA-1007" && cur_lesion_type == "Bone Meta" && suv_max_val < 10.0
+                            best_opt = "18F-PSMA-1007 Bone Lesion with SUV < 10 (FPR 51.4%)"
+                        end
+                        if cur_lesion_type == "Bone Meta" && q_blood > 0 && suv_max_val < q_blood
+                            best_opt = "Unspecified Bone Uptake (UBU)"
+                        end
+                    end
+                catch e
+                    @warn "SUV Quantitative autofill failed: $e"
+                end
+
+                # 4. Auto-compute Volume
+                vol_dict = Dict{String, Float64}()
+                try
+                    vol_dict = compute_lesion_volume(cur_lid, cur_tp)
+                catch e
+                    @warn "Volume computation failed for lesion $cur_lid: $e"
+                end
+                vol_cc = get(vol_dict, "volume_cc", 0.0)
+                vol_mm3 = get(vol_dict, "volume_mm3", 0.0)
+                diameter = get(vol_dict, "diameter_mm", 0.0)
+
+                # 5. Match analysis
+                analysis = nothing
+                analysis_str = ""
+                if cur_cv
+                    try
+                        analysis = compute_match_analysis(cur_lid, cur_tp)
+                        if analysis !== nothing
+                            analysis_str = format_match_analysis(analysis)
+                        elseif vol_cc > 0
+                            analysis_str = "Vol: $(round(vol_cc, digits=2))cc ($(round(diameter, digits=1))mm⌀)"
+                        end
+                    catch e
+                        @warn "Volume/Match analysis failed for lesion $cur_lid: $e"
+                    end
+                else
+                    if vol_cc > 0
+                        analysis_str = "Vol: $(round(vol_cc, digits=2))cc ($(round(diameter, digits=1))mm⌀)"
+                    end
+                end
+
+                @async begin
+                    try
+                        is_still_active = parse_lesion_id(active_lesion_id[]) == cur_lid
+                        if is_still_active
+                            lbl_suv_comparison.text[] = !isempty(cmp_str) ? cmp_str : ""
+                            lbl_match_analysis.text[] = analysis_str
+
+                            suv_max_str = suv_max_val > 0.0f0 ? string(round(suv_max_val, digits=1)) : "0.0"
+                            suv_mean_str = suv_mean_val > 0.0f0 ? string(round(suv_mean_val, digits=1)) : "0.0"
+
+                            if (suv_max_val > 0.0f0 || !force_overwrite || has_pet_tp)
+                                if haskey(field_widgets, "SUV max") && field_widgets["SUV max"] isa Textbox
+                                    cur_tb = _safe_strip(field_widgets["SUV max"].displayed_string[])
+                                    if force_overwrite || isempty(cur_tb) || cur_tb == "0.0" || cur_tb == "0" || occursin(":", cur_tb) || occursin(";", cur_tb)
+                                        _set_tb_val!(field_widgets["SUV max"], suv_max_str)
+                                    end
+                                end
+
+                                if haskey(field_widgets, "SUV mean") && field_widgets["SUV mean"] isa Textbox
+                                    cur_tb = _safe_strip(field_widgets["SUV mean"].displayed_string[])
+                                    if force_overwrite || isempty(cur_tb) || cur_tb == "0.0" || cur_tb == "0" || occursin(":", cur_tb) || occursin(";", cur_tb)
+                                        _set_tb_val!(field_widgets["SUV mean"], suv_mean_str)
+                                    end
+                                end
+                            end
+
+                            saved_quant = get(cur_data, "SUV Quantitative Metrics & References", "")
+                            if (isempty(saved_quant) || saved_quant == "- select -") && best_opt !== nothing
+                                if haskey(field_widgets, "SUV Quantitative Metrics & References")
+                                    w_quant = field_widgets["SUV Quantitative Metrics & References"]
+                                    if w_quant isa Menu
+                                        q_opts = w_quant.options[]
+                                        q_idx = findfirst(==(best_opt), q_opts)
+                                        if q_idx !== nothing && w_quant.i_selected[] != q_idx
+                                            w_quant.i_selected[] = q_idx
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        # Persist computed metrics into DB
+                        async_db_updates = Dict{String, Any}()
+                        if suv_max_val > 0.0f0
+                            suv_max_str = string(round(suv_max_val, digits=1))
+                            suv_mean_str = string(round(suv_mean_val, digits=1))
+                            async_db_updates["SUV max"] = suv_max_str
+                            async_db_updates["SUV mean"] = suv_mean_str
+                            async_db_updates["_SUV_peak"] = string(round(suv_peak_val, digits=1))
+                            async_db_updates["_SUV_metrics"] = suv_str
+                        elseif force_overwrite && has_pet_tp
+                            async_db_updates["SUV max"] = "0.0"
+                            async_db_updates["SUV mean"] = "0.0"
+                            async_db_updates["_SUV_peak"] = "0.0"
+                        end
+                        saved_quant = get(cur_data, "SUV Quantitative Metrics & References", "")
+                        if (isempty(saved_quant) || saved_quant == "- select -") && best_opt !== nothing
+                            async_db_updates["SUV Quantitative Metrics & References"] = best_opt
+                        end
+                        if vol_cc > 0
+                            async_db_updates["_Volume_mm3"] = string(round(vol_mm3, digits=1))
+                            async_db_updates["_Volume_cc"] = string(round(vol_cc, digits=3))
+                            async_db_updates["_Diameter_mm"] = string(round(diameter, digits=1))
+                        end
+                        if analysis !== nothing
+                            async_db_updates["_MatchGroup"] = string(analysis.group_id)
+                            async_db_updates["_RECIP"] = analysis.recip_category
+                            if analysis.baseline_volume_cc > 0.001
+                                async_db_updates["_VolDelta_pct"] = string(round(analysis.volume_delta_pct, digits=1))
+                                async_db_updates["_VolDelta_cc"] = string(round(analysis.volume_delta_abs_cc, digits=3))
+                            end
+                            if analysis.baseline_suv_max > 0.1f0
+                                async_db_updates["_SUVDelta"] = string(round(analysis.suv_delta_abs, digits=1))
+                                async_db_updates["_SUVDelta_pct"] = string(round(analysis.suv_delta_pct, digits=1))
+                            end
+                        end
+
+                        if !isempty(async_db_updates)
+                            canonical_key = string(cur_lid)
+                            db = copy(lesion_db[])
+                            cur_ld = copy(get(db, canonical_key, Dict{String,Any}()))
+                            for (k, v) in async_db_updates
+                                cur_ld[k] = v
+                            end
+                            db[canonical_key] = cur_ld
+                            _is_autosaving[] = true
+                            try
+                                lesion_db[] = db
+                            finally
+                                _is_autosaving[] = false
+                            end
+                            _db_dirty[] = true
+                            try ESR.invalidate_report!(cur_tp) catch; end
+                            if force_overwrite && is_still_active
+                                try trigger_autosave(skip_dictation=true) catch; end
+                            end
+                        end
+                    catch e
+                        @warn "Async UI metrics update failed for lesion $cur_lid" e
+                    end
+                end
+            catch e
+                @warn "Async metrics background thread error for lesion $cur_lid" e
+            end
         end
     end
 
@@ -11905,45 +12369,21 @@ function create_metadata_window(
                           startswith(lowercase(strip(cur_id_str)), "lesion")
         is_stale_ln_on_mri = (is_mri_cur || (LA_z !== nothing && LA_z.is_prostate_structure(raw_organ))) &&
                              (occursin("Inguinal", cur_id_str) || occursin("Lymph", cur_id_str) || occursin("Node", cur_id_str))
-        if lid > 0 && (is_generic_name || is_stale_ln_on_mri) && !isempty(t_base)
-            clean_disp = replace(t_base, r"\s*\(UBERON\)" => "")
-            clean_disp = titlecase(replace(clean_disp, "_" => " "))
-            new_display_name = "$lid: $clean_disp"
-            if new_display_name != cur_id_str
-                # Rename in dropdown list
-                opts = copy(lesion_ids[])
-                idx = findfirst(opt -> parse_lesion_id(opt) == lid, opts)
-                if idx !== nothing
-                    opts[idx] = new_display_name
-                    is_syncing_selection[] = true
-                    try
-                        lesion_ids[] = opts
-                        les_menu.options[] = opts
-                        les_menu.selection[] = new_display_name
-                        les_menu.i_selected[] = idx
-                        _skip_apply_state[] = true
-                        active_lesion_id[] = new_display_name
-                    finally
-                        is_syncing_selection[] = false
-                    end
+        cur_clean_nm = replace(cur_id_str, Regex("^$(lid):\\s*") => "")
+        loc_cur_nm = get(data, "Anatomic Location", "")
+        type_cur_nm = get(data, "LesionType", active_lesion_type[])
+        has_stale_contradictory_name = !is_mri_cur && !isempty(cur_clean_nm) && !startswith(lowercase(cur_clean_nm), "nnunet") &&
+                                       (_saved_user_edited ||
+                                        (!_is_anatomy_compatible_with_location(cur_clean_nm, loc_cur_nm, type_cur_nm) &&
+                                         _is_anatomy_compatible_with_location(t_base, loc_cur_nm, type_cur_nm)))
+        if lid > 0 && (is_generic_name || is_stale_ln_on_mri || has_stale_contradictory_name) && !isempty(t_base)
+            _, _, expected_disp = _format_lesion_display_name(lid, t_base, t_side)
+            if !isempty(expected_disp) && expected_disp != cur_id_str
+                renamed = _sync_active_lesion_anatomy_name!(lid, t_base, t_side; user_edited=_saved_user_edited, sync_db=true, update_organ_map=true)
+                if !isempty(renamed)
+                    cur_id_str = renamed
+                    if _MEH.PERF_LOG[]; println("Auto-renamed lesion to '$renamed'"); flush(stdout); end
                 end
-                # Update in lesion_db: store under canonical key string(lid)
-                db = copy(lesion_db[])
-                can_k = string(lid)
-                if haskey(db, can_k) && db[can_k] isa AbstractDict
-                    db[can_k]["_display_name"] = new_display_name
-                else
-                    db[can_k] = Dict{String, Any}("_display_name" => new_display_name)
-                end
-                _is_autosaving[] = true
-                try
-                    lesion_db[] = db
-                finally
-                    _is_autosaving[] = false
-                end
-                active_lesion_display[] = new_display_name
-                cur_id_str = new_display_name
-                if _MEH.PERF_LOG[]; println("Auto-renamed lesion to '$new_display_name'"); flush(stdout); end
             end
         end
         
@@ -12050,7 +12490,6 @@ function create_metadata_window(
         _set!(lbl_suv_comparison.text, "...")
         _set!(lbl_match_analysis.text, "...")
 
-        cur_id_str = active_lesion_id[]
         cur_lid = lid
         cur_tp = tp_idx
         cur_cv = cv_active[]
@@ -12058,200 +12497,7 @@ function create_metadata_window(
         cur_lesion_type = try; active_lesion_type[]; catch; ""; end
         cur_radioligand = menu_radioligand.selection[] !== nothing ? String(menu_radioligand.selection[]) : ""
 
-        Threads.@spawn begin
-            try
-                # 1. Auto-compute SUV metrics (per lesion, across all mask voxels)
-                suv_metrics = get_lesion_suv_metrics(cur_lid, cur_tp)
-                suv_max_val = suv_metrics.max
-                suv_mean_val = suv_metrics.mean
-                suv_peak_val = suv_metrics.peak
-
-                suv_str = ""
-                try
-                    cache_key = (cur_tp, cur_lid)
-                    suv_str = get(_lesion_suv_cache, cache_key, "")
-                    if isempty(suv_str)
-                        suv_str = compute_lesion_suv_string(cur_lid, cur_tp)
-                        if !isempty(suv_str)
-                            _lesion_suv_cache[cache_key] = suv_str
-                        end
-                    end
-                catch e
-                    @warn "Auto-SUV computation failed for lesion $cur_lid: $e"
-                end
-
-                # 2. Auto-compute PROMISE score and SUV comparison against background organs
-                cmp_str = ""
-                try
-                    if suv_max_val > 0
-                        bg = get_background_suvs(cur_tp)
-                        cmp_str = compute_suv_comparison_string(suv_max_val, bg)
-                    end
-                catch e
-                    @warn "PROMISE auto-computation failed: $e"
-                end
-
-                # 3. Auto-fill SUV Quantitative Metrics & References
-                best_opt = nothing
-                try
-                    if suv_max_val > 0
-                        bg = get_background_suvs(cur_tp)
-                        q_blood   = get(bg, "blood", 0.0f0)
-                        q_liver   = get(bg, "liver", 0.0f0)
-                        q_parotid = get(bg, "parotid", 0.0f0)
-                        
-                        if suv_peak_val >= q_parotid && q_parotid > 0
-                            best_opt = "SUVpeak > Parotid SUVmean (PROMISE = 3)"
-                        elseif suv_peak_val >= q_liver && q_liver > 0
-                            best_opt = "SUVpeak > Liver SUVmean (PROMISE ≥ 2)"
-                        elseif suv_peak_val >= q_blood && q_blood > 0
-                            best_opt = "SUVpeak > Blood Pool SUVmean (PSMA Avid)"
-                        elseif q_blood > 0 && suv_peak_val < q_blood
-                            best_opt = "SUVpeak < Blood Pool SUVmean (PSMA Cold)"
-                        end
-                        if suv_max_val > 12.0
-                            best_opt = "SUVmax > 12 (Definite Primary)"
-                        end
-                        if q_liver > 0 && suv_max_val / q_liver > 2.5
-                            best_opt = something(best_opt, "Lesion-to-Background Ratio (LBR) > 2.5")
-                        end
-                        if cur_radioligand == "18F-PSMA-1007" && cur_lesion_type == "Bone Meta" && suv_max_val < 10.0
-                            best_opt = "18F-PSMA-1007 Bone Lesion with SUV < 10 (FPR 51.4%)"
-                        end
-                        if cur_lesion_type == "Bone Meta" && q_blood > 0 && suv_max_val < q_blood
-                            best_opt = "Unspecified Bone Uptake (UBU)"
-                        end
-                    end
-                catch e
-                    @warn "SUV Quantitative autofill failed: $e"
-                end
-
-                # 4. Auto-compute Volume
-                vol_dict = Dict{String, Float64}()
-                try
-                    vol_dict = compute_lesion_volume(cur_lid, cur_tp)
-                catch e
-                    @warn "Volume computation failed for lesion $cur_lid: $e"
-                end
-                vol_cc = get(vol_dict, "volume_cc", 0.0)
-                vol_mm3 = get(vol_dict, "volume_mm3", 0.0)
-                diameter = get(vol_dict, "diameter_mm", 0.0)
-
-                # 5. Match analysis
-                analysis = nothing
-                analysis_str = ""
-                if cur_cv
-                    try
-                        analysis = compute_match_analysis(cur_lid, cur_tp)
-                        if analysis !== nothing
-                            analysis_str = format_match_analysis(analysis)
-                        elseif vol_cc > 0
-                            analysis_str = "Vol: $(round(vol_cc, digits=2))cc ($(round(diameter, digits=1))mm⌀)"
-                        end
-                    catch e
-                        @warn "Volume/Match analysis failed for lesion $cur_lid: $e"
-                    end
-                else
-                    if vol_cc > 0
-                        analysis_str = "Vol: $(round(vol_cc, digits=2))cc ($(round(diameter, digits=1))mm⌀)"
-                    end
-                end
-
-                @async begin
-                    try
-                        # Update UI only if the lesion is still active
-                        if active_lesion_id[] == cur_id_str
-                            lbl_suv_comparison.text[] = !isempty(cmp_str) ? cmp_str : ""
-                            lbl_match_analysis.text[] = analysis_str
-
-                            suv_max_str = suv_max_val > 0.0f0 ? string(round(suv_max_val, digits=1)) : "0.0"
-                            suv_mean_str = suv_mean_val > 0.0f0 ? string(round(suv_mean_val, digits=1)) : "0.0"
-
-                            if haskey(field_widgets, "SUV max") && field_widgets["SUV max"] isa Textbox
-                                cur_tb = _safe_strip(field_widgets["SUV max"].displayed_string[])
-                                if isempty(cur_tb) || cur_tb == "0.0" || cur_tb == "0" || occursin(":", cur_tb) || occursin(";", cur_tb)
-                                    _set_tb_val!(field_widgets["SUV max"], suv_max_str)
-                                end
-                            end
-
-                            if haskey(field_widgets, "SUV mean") && field_widgets["SUV mean"] isa Textbox
-                                cur_tb = _safe_strip(field_widgets["SUV mean"].displayed_string[])
-                                if isempty(cur_tb) || cur_tb == "0.0" || cur_tb == "0" || occursin(":", cur_tb) || occursin(";", cur_tb)
-                                    _set_tb_val!(field_widgets["SUV mean"], suv_mean_str)
-                                end
-                            end
-
-                            saved_quant = get(cur_data, "SUV Quantitative Metrics & References", "")
-                            if (isempty(saved_quant) || saved_quant == "- select -") && best_opt !== nothing
-                                if haskey(field_widgets, "SUV Quantitative Metrics & References")
-                                    w_quant = field_widgets["SUV Quantitative Metrics & References"]
-                                    if w_quant isa Menu
-                                        q_opts = w_quant.options[]
-                                        q_idx = findfirst(==(best_opt), q_opts)
-                                        if q_idx !== nothing && w_quant.i_selected[] != q_idx
-                                            w_quant.i_selected[] = q_idx
-                                        end
-                                    end
-                                end
-                            end
-                        end
-
-                        # Persist computed metrics into DB
-                        async_db_updates = Dict{String, Any}()
-                        if suv_max_val > 0.0f0
-                            suv_max_str = string(round(suv_max_val, digits=1))
-                            suv_mean_str = string(round(suv_mean_val, digits=1))
-                            async_db_updates["SUV max"] = suv_max_str
-                            async_db_updates["SUV mean"] = suv_mean_str
-                            async_db_updates["_SUV_peak"] = string(round(suv_peak_val, digits=1))
-                            async_db_updates["_SUV_metrics"] = suv_str
-                        end
-                        saved_quant = get(cur_data, "SUV Quantitative Metrics & References", "")
-                        if (isempty(saved_quant) || saved_quant == "- select -") && best_opt !== nothing
-                            async_db_updates["SUV Quantitative Metrics & References"] = best_opt
-                        end
-                        if vol_cc > 0
-                            async_db_updates["_Volume_mm3"] = string(round(vol_mm3, digits=1))
-                            async_db_updates["_Volume_cc"] = string(round(vol_cc, digits=3))
-                            async_db_updates["_Diameter_mm"] = string(round(diameter, digits=1))
-                        end
-                        if analysis !== nothing
-                            async_db_updates["_MatchGroup"] = string(analysis.group_id)
-                            async_db_updates["_RECIP"] = analysis.recip_category
-                            if analysis.baseline_volume_cc > 0.001
-                                async_db_updates["_VolDelta_pct"] = string(round(analysis.volume_delta_pct, digits=1))
-                                async_db_updates["_VolDelta_cc"] = string(round(analysis.volume_delta_abs_cc, digits=3))
-                            end
-                            if analysis.baseline_suv_max > 0.1f0
-                                async_db_updates["_SUVDelta"] = string(round(analysis.suv_delta_abs, digits=1))
-                                async_db_updates["_SUVDelta_pct"] = string(round(analysis.suv_delta_pct, digits=1))
-                            end
-                        end
-
-                        if !isempty(async_db_updates)
-                            canonical_key = string(cur_lid)
-                            db = copy(lesion_db[])
-                            cur_ld = copy(get(db, canonical_key, Dict{String,Any}()))
-                            for (k, v) in async_db_updates
-                                cur_ld[k] = v
-                            end
-                            db[canonical_key] = cur_ld
-                            _is_autosaving[] = true
-                            try
-                                lesion_db[] = db
-                            finally
-                                _is_autosaving[] = false
-                            end
-                            try ESR.invalidate_report!(cur_tp) catch; end
-                        end
-                    catch e
-                        @warn "Async UI metrics update failed for lesion $cur_lid" e
-                    end
-                end
-            catch e
-                @warn "Async metrics background thread error for lesion $cur_lid" e
-            end
-        end
+        _recompute_and_apply_lesion_metrics!(cur_lid, cur_tp, cur_data, cur_lesion_type, cur_radioligand, cur_cv; force_overwrite=false)
         _t_suv = round((time_ns()-_t_apply_start)/1e6, digits=1)
         
         # ── Restore No CT Correlate toggle ───────────────────────────────
@@ -13303,88 +13549,35 @@ function create_metadata_window(
     on(menu_base_anat.selection) do sel
         if !_is_applying_state[]
             _user_edited_anatomy[] = true
-            cur_id_str = active_lesion_id[]
-            lid = parse_lesion_id(cur_id_str)
+            lid = parse_lesion_id(active_lesion_id[])
             if lid !== nothing && lid > 0
-                tp_idx = try _MEH.current_tp_index[] catch; 0 end
                 base_val = sel === nothing ? "" : String(sel)
-                clean_name = replace(base_val, r"\s*\(UBERON\)" => "")
-                clean_name = titlecase(replace(clean_name, "_" => " "))
                 side_val = menu_side.selection[] === nothing ? "" : String(menu_side.selection[])
-                side_prefix = (isempty(side_val) || side_val == "None") ? "" : "$side_val "
-                full_name = side_prefix * clean_name
-                
-                target_om = get!(_MEH.tp_organ_mapping, tp_idx, Dict{Int, String}())
-                target_om[lid] = clean_name
-                _MEH.global_organ_mapping[][lid] = clean_name
-                target_sn = get!(_MEH.tp_segment_names, tp_idx, Dict{Int, String}())
-                target_sn[lid] = full_name
-
-                if !isempty(clean_name)
-                    new_display = "$lid: $full_name"
-                    curr_opts = copy(lesion_ids[])
-                    idx = findfirst(opt -> parse_lesion_id(opt) == lid, curr_opts)
-                    if idx !== nothing
-                        curr_opts[idx] = new_display
-                        is_syncing_selection[] = true
-                        try
-                            lesion_ids[] = curr_opts
-                            les_menu.options[] = curr_opts
-                            les_menu.selection[] = new_display
-                            les_menu.i_selected[] = idx
-                            _skip_apply_state[] = true
-                            active_lesion_id[] = new_display
-                        finally
-                            is_syncing_selection[] = false
-                        end
-                    end
-                end
+                _sync_active_lesion_anatomy_name!(lid, base_val, side_val; user_edited=true, sync_db=true, update_organ_map=true)
             end
         end
         trigger_autosave()
     end
     # OntologyBuilder anatomical detail rows
     for i in 1:MAX_ANAT_ROWS
-        on(anat_struct_menus[i].selection) do _; trigger_autosave(); end
-        on(anat_rel_menus[i].selection) do _; trigger_autosave(); end
+        on(anat_struct_menus[i].selection) do _
+            _maybe_sync_anatomy_from_location!()
+            trigger_autosave()
+        end
+        on(anat_rel_menus[i].selection) do _
+            _maybe_sync_anatomy_from_location!()
+            trigger_autosave()
+        end
     end
     on(anat_active_count) do _; trigger_autosave(); end
     on(menu_side.selection) do sel
         if !_is_applying_state[]
-            cur_id_str = active_lesion_id[]
-            lid = parse_lesion_id(cur_id_str)
+            lid = parse_lesion_id(active_lesion_id[])
             if lid !== nothing && lid > 0
-                tp_idx = try _MEH.current_tp_index[] catch; 0 end
                 base_sel = menu_base_anat.selection[]
                 base_val = base_sel === nothing ? "" : String(base_sel)
-                clean_name = replace(base_val, r"\s*\(UBERON\)" => "")
-                clean_name = titlecase(replace(clean_name, "_" => " "))
                 side_val = sel === nothing ? "" : String(sel)
-                side_prefix = (isempty(side_val) || side_val == "None") ? "" : "$side_val "
-                full_name = side_prefix * clean_name
-                
-                target_sn = get!(_MEH.tp_segment_names, tp_idx, Dict{Int, String}())
-                target_sn[lid] = full_name
-
-                if !isempty(clean_name)
-                    new_display = "$lid: $full_name"
-                    curr_opts = copy(lesion_ids[])
-                    idx = findfirst(opt -> parse_lesion_id(opt) == lid, curr_opts)
-                    if idx !== nothing
-                        curr_opts[idx] = new_display
-                        is_syncing_selection[] = true
-                        try
-                            lesion_ids[] = curr_opts
-                            les_menu.options[] = curr_opts
-                            les_menu.selection[] = new_display
-                            les_menu.i_selected[] = idx
-                            _skip_apply_state[] = true
-                            active_lesion_id[] = new_display
-                        finally
-                            is_syncing_selection[] = false
-                        end
-                    end
-                end
+                _sync_active_lesion_anatomy_name!(lid, base_val, side_val; user_edited=true, sync_db=true, update_organ_map=false)
             end
         end
         trigger_autosave()
@@ -13422,7 +13615,14 @@ function create_metadata_window(
                 end
             end
         elseif w isa Menu
-            on(w.selection) do _; trigger_autosave(); end
+            if q.short in ("Anatomic Location", "Anatomical Sublocation")
+                on(w.selection) do _
+                    _maybe_sync_anatomy_from_location!()
+                    trigger_autosave()
+                end
+            else
+                on(w.selection) do _; trigger_autosave(); end
+            end
         elseif w isa Slider
             on(w.value) do _; trigger_autosave(); end
         end
@@ -13601,6 +13801,25 @@ function create_metadata_window(
         @warn "Failed to register organ_mapping_updated listener: $e"
     end
 
+    # ── Auto-recompute SUVmax, SUVmean, SUVpeak, and volume when a lesion mask is newly drawn or modified ──
+    try
+        on(_MEH.lesion_metrics_updated) do (tp_i, lid_i)
+            lid_i <= 0 && return
+            cur_tp = tp_i >= 0 ? tp_i : (try _MEH.current_tp_index[] catch; 0 end)
+            cur_data = copy(get_lesion_state(lesion_db[], string(lid_i)))
+            cur_ltype = try
+                parse_lesion_id(active_lesion_id[]) == lid_i ? active_lesion_type[] : get(cur_data, "LesionType", "")
+            catch
+                get(cur_data, "LesionType", "")
+            end
+            cur_rad = try (menu_radioligand.selection[] !== nothing ? String(menu_radioligand.selection[]) : "") catch; "" end
+            cur_cv = try cv_active[] catch; false end
+            _recompute_and_apply_lesion_metrics!(lid_i, cur_tp, cur_data, cur_ltype, cur_rad, cur_cv; force_overwrite=true)
+        end
+    catch e
+        @warn "Failed to register lesion_metrics_updated listener: $e"
+    end
+
     @async begin
         while true
             sleep(5.0)
@@ -13693,13 +13912,14 @@ function create_metadata_window(
                         d_disp = get(entry, "_display_name", "")
                         d_anat = get(entry, "BaseAnatomy", "")
                         d_side = get(entry, "BaseAnatomySide", "")
+                        is_ue = get(entry, "_user_edited_anatomy", false) in (true, "true", 1, "1")
                         clean_disp = ""
-                        if !isempty(d_disp) && !startswith(d_disp, "Lesion ")
+                        if is_ue && !isempty(d_anat)
+                            _, clean_disp, _ = _format_lesion_display_name(opt_lid, d_anat, d_side)
+                        elseif !isempty(d_disp) && !startswith(d_disp, "Lesion ")
                             clean_disp = replace(d_disp, Regex("^$(opt_lid):\\s*") => "")
                         elseif !isempty(d_anat)
-                            clean_a = replace(d_anat, r"\s*\(UBERON\)" => "")
-                            clean_a = titlecase(replace(clean_a, "_" => " "))
-                            clean_disp = (isempty(d_side) || d_side == "None" ? "" : "$d_side ") * clean_a
+                            _, clean_disp, _ = _format_lesion_display_name(opt_lid, d_anat, d_side)
                         end
                         if !isempty(clean_disp)
                             new_opt = "$opt_lid: $clean_disp"
@@ -13777,8 +13997,10 @@ function create_metadata_window(
     _lmw_observables[:apply_state] = apply_state
     _lmw_observables[:active_lesion_id] = active_lesion_id
     _lmw_observables[:lesion_ids] = lesion_ids
+    _lmw_observables[:les_menu] = les_menu
     _lmw_observables[:menu_base_anat] = menu_base_anat
     _lmw_observables[:menu_side] = menu_side
+    _lmw_observables[:anat_struct_menus] = anat_struct_menus
     _lmw_observables[:anat_active_count] = anat_active_count
     _lmw_observables[:active_lesion_type] = active_lesion_type
     _lmw_observables[:no_ct_toggle] = no_ct_toggle

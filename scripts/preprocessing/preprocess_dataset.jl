@@ -20,6 +20,8 @@ using .SceneHierarchy
 
 using MedEye3d
 using MedEye3d.LesionAssociation
+using MedEye3d.OrganHeatLesionTracker
+using MedEye3d.UOTLesionTracker
 
 const HIRES_FACTOR = 1.0
 
@@ -32,10 +34,11 @@ function gpu_resample_to_image(im_fixed::MedImages.MedImage, im_moving::MedImage
 end
 
 function main()
-    if isempty(ARGS)
-        error("Usage: julia scripts/preprocess_dataset.jl <data_dir>")
+    pos_args = filter(a -> !startswith(a, "--"), ARGS)
+    if isempty(pos_args)
+        error("Usage: julia scripts/preprocess_dataset.jl <data_dir> [out_filename] [--skip-diffusivity] [--uot-tracking] [--uot-write-matches]")
     end
-    data_dir = abspath(ARGS[1])
+    data_dir = abspath(pos_args[1])
     
     scene_json = joinpath(data_dir, "scene_hierarchy.json")
     if !isfile(scene_json)
@@ -77,7 +80,7 @@ function main()
         end
     end
     
-    out_filename = length(ARGS) >= 2 ? ARGS[2] : "preprocessed_volumes.h5"
+    out_filename = length(pos_args) >= 2 ? pos_args[2] : "preprocessed_volumes.h5"
     h5_path = joinpath(data_dir, out_filename)
     println("Resampling and saving to $h5_path")
     h5_file = h5open(h5_path, "w")
@@ -753,11 +756,24 @@ function main()
     # ═══════════════════════════════════════════════════════════════════════
     println("\n=== Phase 5: 5-Organ Anatomical Mapping & Heat-Kernel Lesion Growth ===")
     try
-        using MedEye3d.OrganHeatLesionTracker
         OrganHeatLesionTracker.propagate_all_timepoints!(h5_path; verbose=true)
         println("  ✅ 5-Organ Heat-Kernel Lesion Mapping complete!")
     catch e
         println("  ⚠️ Organ-Heat Lesion Tracking encountered: $e")
+    end
+
+    if "--uot-tracking" in ARGS || "--uot-write-matches" in ARGS
+        println("\n=== Phase 5b: UOT & Sliding-Laplacian Lesion Tracking (Opt-in) ===")
+        try
+            UOTLesionTracker.track_hdf5_uot!(
+                h5_path;
+                write_matches = ("--uot-write-matches" in ARGS),
+                verbose = true,
+            )
+            println("  ✅ UOT & Sliding-Laplacian Lesion Tracking complete!")
+        catch e
+            println("  ⚠️ UOT Lesion Tracking encountered: $e")
+        end
     end
 
     println("\n✅ Pre-processing complete. HDF5 is now the single source of truth.")

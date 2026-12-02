@@ -157,6 +157,10 @@ include(joinpath("preprocessing", "OrganHeatLesionTracker.jl"))
 using .OrganHeatLesionTracker
 export OrganHeatLesionTracker
 
+include(joinpath("preprocessing", "UOTLesionTracker.jl"))
+using .UOTLesionTracker
+export UOTLesionTracker
+
 
 include(joinpath("display", "XnatLoginWindow.jl"))
 using .XnatLoginWindow

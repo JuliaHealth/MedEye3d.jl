@@ -741,6 +741,7 @@ def process_spectct(args):
     preproc_jl = os.path.join(SCRIPT_DIR, "preprocess_dataset.jl")
     env_jl = os.environ.copy()
     env_jl["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    env_jl["JULIA_NUM_THREADS"] = "1"
     env_jl["LN_RULES_DIR"] = LN_RULES_DIR
     env_jl["LN_SEG_PYTHON"] = seg_py
     subprocess.run(
@@ -836,12 +837,39 @@ def main():
     ap.add_argument("--models", nargs="+", help="Override lymph_node_rules CT model list")
     ap.add_argument("--force-seg", action="store_true", help="Force recomputation of CT/CADS/Dataset501 segmentations")
     ap.add_argument("--force-ln", action="store_true", help="Force recomputation of lymph_node_rules GPU DagVm")
+    ap.add_argument("--run-uot-tracking", action="store_true",
+                    help="Optional: after HDF5 creation, run registration-aware Unbalanced Optimal Transport lesion tracking "
+                         "(writes _meta_/uot_lesion_tracking.json; see docs/lesion_tracking_ubalanced_OT.md)")
+    ap.add_argument("--uot-write-matches", action="store_true",
+                    help="With --run-uot-tracking: also rewrite _meta_/matches.json from UOT lineage "
+                         "(previous matches are backed up to _meta_/matches_pre_uot_backup.json)")
     args = ap.parse_args()
 
     if args.mode == "spectct":
         process_spectct(args)
     else:
         process_petct_or_bimodal(args)
+
+    if args.run_uot_tracking:
+        _run_optional_uot_tracking(args)
+
+
+def _run_optional_uot_tracking(args):
+    """Opt-in UOT lesion tracking on the freshly written HDF5. Never fails the preprocessing run."""
+    h5_path = os.path.join(args.case_dir, args.out_h5)
+    try:
+        if SCRIPT_DIR not in sys.path:
+            sys.path.insert(0, SCRIPT_DIR)
+        import uot_lesion_tracking as uot
+
+        import torch
+        dev = f"cuda:{args.gpu}" if torch.cuda.is_available() and torch.cuda.device_count() > args.gpu else "auto"
+        cfg = uot.UOTTrackingConfig(device=dev)
+        print(f"=== [UOT] Registration-aware UOT lesion tracking on {h5_path} ===")
+        uot.track_hdf5_case(h5_path, config=cfg, write_matches=args.uot_write_matches, verbose=True)
+        print("✅ [UOT] Wrote _meta_/uot_lesion_tracking.json" + (" and _meta_/matches.json" if args.uot_write_matches else ""))
+    except Exception as e:  # tracking is optional; keep the verified HDF5 intact
+        print(f"⚠️  [UOT] Lesion tracking skipped: {type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":

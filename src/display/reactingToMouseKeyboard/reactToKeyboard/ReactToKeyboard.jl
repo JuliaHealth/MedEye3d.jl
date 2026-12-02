@@ -394,11 +394,12 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             return
 
         elseif keyInputInfo.scancode == Int32(GLFW.KEY_Z)
-            if keyInputInfo.action == GLFW.PRESS && !is_ctrl_down_ref[]
+            _ctrl_z = is_ctrl_down_ref[] || ((keyInputInfo.mods & Int32(0x0002)) != 0)
+            if keyInputInfo.action == GLFW.PRESS && !_ctrl_z
                 ch = _get_event_channel()
                 ch !== nothing && put!(ch, MakieEvents.ZoomToFitEvent(0))
                 return
-            elseif keyInputInfo.action == GLFW.PRESS && is_ctrl_down_ref[]
+            elseif keyInputInfo.action == GLFW.PRESS && _ctrl_z
                 # Ctrl+Z: undo last action (lesion deletion, etc.)
                 ch = _get_event_channel()
                 ch !== nothing && put!(ch, MakieEvents.UndoEvent())

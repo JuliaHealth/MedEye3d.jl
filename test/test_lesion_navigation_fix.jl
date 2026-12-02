@@ -2991,6 +2991,14 @@ end
     old_lid = MEH.current_active_lesion_id[]
     old_ln = MEH.lymph_node_validation_mode[]
     old_db_ref = LMW._active_lesion_db[]
+    has_lids_obs = haskey(LMW._lmw_observables, :lesion_ids)
+    has_act_obs = haskey(LMW._lmw_observables, :active_lesion_id)
+    if !has_lids_obs
+        LMW._lmw_observables[:lesion_ids] = Observable(String[])
+    end
+    if !has_act_obs
+        LMW._lmw_observables[:active_lesion_id] = Observable("")
+    end
     old_lids = copy(LMW._lmw_observables[:lesion_ids][])
     old_act = LMW._lmw_observables[:active_lesion_id][]
 
@@ -3222,5 +3230,413 @@ end
         MedEye3d.ForDisplayStructs.s_scroll_used_ref[] = old_s_used
         MEH.current_windowing["PET"] = old_pet
         LMW._lmw_observables[:sync_pet_gui](old_pet[1], old_pet[2])
+    end
+end
+
+@testset "Test 40: Per-TP Lesion Deletion Isolation, MRI Sync Mapping & Ctrl+Z Undo" begin
+    old_cache = copy(MEH.tp_data_cache)
+    old_tp = MEH.current_tp_index[]
+    old_lid = MEH.current_active_lesion_id[]
+    old_ln = MEH.lymph_node_validation_mode[]
+    old_mri_main = MEH.mri_main_multimodal_mode[]
+    old_single = MEH.is_single_lesion_mode[]
+    old_cmp = MEH.compare_mode[]
+    old_mri_cmp = MEH.mri_compare_mode[]
+    old_mri_tps = copy(MEH.mri_compare_tps)
+    old_node_names = copy(MEH.tp_node_names)
+    old_db_ref = LMW._active_lesion_db[]
+    has_lids_obs = haskey(LMW._lmw_observables, :lesion_ids)
+    has_act_obs = haskey(LMW._lmw_observables, :active_lesion_id)
+    if !has_lids_obs
+        LMW._lmw_observables[:lesion_ids] = Observable(String[])
+    end
+    if !has_act_obs
+        LMW._lmw_observables[:active_lesion_id] = Observable("")
+    end
+    old_lids = copy(LMW._lmw_observables[:lesion_ids][])
+    old_act = LMW._lmw_observables[:active_lesion_id][]
+    LA = MedEye3d.LesionAssociation
+    old_matches = deepcopy(LA.MATCH_GROUPS)
+
+    try
+        MEH.UndoStack.clear_undo!()
+        MEH.lymph_node_validation_mode[] = false
+        MEH.current_tp_index[] = 0
+        MEH.mri_main_multimodal_mode[] = true
+        MEH.is_single_lesion_mode[] = true
+        MEH.compare_mode[] = false
+        MEH.mri_compare_mode[] = false
+        empty!(MEH.mri_compare_tps)
+        push!(MEH.mri_compare_tps, 1)
+        MEH.tp_node_names[0] = "PET_Lesions_0"
+        MEH.tp_node_names[1] = "PET_Lesions_1"
+
+        # TP 0 (CT): lid=1 (small urethra) and lid=2 (prostate)
+        ct_mask = zeros(Int16, 16, 16, 16)
+        ct_mask[2:3, 2:3, 2:3] .= Int16(1)
+        ct_mask[8:11, 8:11, 8:11] .= Int16(2)
+        MEH.tp_data_cache[0] = MEH.TpCacheEntry(
+            zeros(Float32, 16, 16, 16), zeros(Float32, 16, 16, 16), copy(ct_mask), zeros(Int8, 16, 16, 16),
+            UInt16.(ct_mask), ct_mask, copy(ct_mask)
+        )
+
+        # TP 1 (MRI): lid=1 (Prostate Primary Lesion), linked to CT lid=2 via MATCH_GROUPS
+        mri_mask = zeros(Int16, 16, 16, 16)
+        mri_mask[8:11, 8:11, 8:11] .= Int16(1)
+        MEH.tp_data_cache[1] = MEH.TpCacheEntry(
+            ones(Float32, 16, 16, 16), zeros(Float32, 16, 16, 16), copy(mri_mask), zeros(Int8, 16, 16, 16),
+            UInt16.(mri_mask), mri_mask, copy(mri_mask)
+        )
+
+        empty!(LA.MATCH_GROUPS)
+        LA.MATCH_GROUPS[1] = [("PET_Lesions_0", 1, "urethra")]
+        LA.MATCH_GROUPS[2] = [("PET_Lesions_0", 2, "prostate_2"), ("PET_Lesions_1", 1, "Prostate Primary Lesion")]
+
+        mask_ts1 = MEH.TextureSpec{Int16}(name="Mask", isMainImage=false, isEditable=true, isMultiDiscreteMask=true, minAndMaxValue=Int16[0, 10])
+        scr1 = MEH.FullScrollableDat(
+            dimensionToScroll=3, slicesNumber=Int32(16), currentTpIndex=1,
+            dataToScroll=[MEH.ThreeDimRawDat{Int16}(type=Int16, name="Mask", dat=copy(mri_mask))],
+            dataToScrollDims=MEH.DataToScrollDims(voxelSize=(1.0, 1.0, 1.0))
+        )
+        disp1 = MEH.forDisplayObjects(listOfTextSpecifications=[mask_ts1])
+        calc1 = MEH.CalcDimsStruct(mainImageQuadVert = ones(Float32, 32), mainQuadVertSize = 128)
+        st1 = MEH.StateDataFields(calcDimsStruct=calc1, onScrollData=scr1, mainForDisplayObjects=disp1, currentDisplayedSlice=9)
+        states = [st1]
+
+        test_db = Observable(Dict{String, Any}(
+            "1" => Dict{String, Any}("_display_name" => "1: urethra"),
+            "2" => Dict{String, Any}("_display_name" => "2: prostate_2"),
+        ))
+        LMW._active_lesion_db[] = test_db
+        LMW._lmw_observables[:lesion_ids][] = ["1: urethra", "2: prostate_2"]
+        LMW._lmw_observables[:active_lesion_id][] = "1: urethra"
+        MEH.current_active_lesion_id[] = 1
+
+        # 1. Cross-TP MRI panel sync must NOT highlight MRI lid=1 when CT lid=1 (unlinked) is active
+        MEH.reactToSyncLesion(MakieEvents.SyncLesionEvent(1, true), states)
+        @test !(1.0f0 in mask_ts1.allowedIDs)
+
+        # Selecting CT lid=2 (linked to MRI lid=1) highlights MRI lid=1
+        MEH.reactToSyncLesion(MakieEvents.SyncLesionEvent(2, true), states)
+        @test 1.0f0 in mask_ts1.allowedIDs
+
+        # 2. Deleting CT lid=1 must preserve MRI TP 1 lid=1 (both cache and panel buffer) and MATCH_GROUPS[2]
+        MEH.current_active_lesion_id[] = 1
+        LMW._lmw_observables[:active_lesion_id][] = "1: urethra"
+        MEH.reactToDeleteLesion(MakieEvents.DeleteLesionEvent(1), states)
+        @test count(==(Int16(1)), MEH.tp_data_cache[0].mask_i16) == 0
+        @test count(==(Int16(2)), MEH.tp_data_cache[0].mask_i16) == 64
+        @test count(==(Int16(1)), MEH.tp_data_cache[1].mask_i16) == 64
+        @test count(==(Int16(1)), st1.onScrollData.dataToScroll[1].dat) == 64
+        @test !haskey(LA.MATCH_GROUPS, 1)
+        @test haskey(LA.MATCH_GROUPS, 2)
+
+        # 3. Ctrl+Z (even with mods=0x0002 when ctrl ref is false) queues UndoEvent and restores cleanly
+        RK = MedEye3d.ReactOnKeyboard
+        test_ch = Channel{Any}(8)
+        old_kb_ch = RK.keyboard_channel_ref[]
+        old_ctrl_ref = RK.is_ctrl_down_ref[]
+        try
+            RK.register_keyboard_channel!(test_ch)
+            RK.is_ctrl_down_ref[] = false
+            RK.reactToKeyInput(MedEye3d.ForDisplayStructs.KeyInputFields(scancode=Int32(RK.GLFW.KEY_Z), action=RK.GLFW.PRESS, mods=Int32(0x0002)), states)
+            @test isready(test_ch) && take!(test_ch) isa MakieEvents.UndoEvent
+        finally
+            RK.keyboard_channel_ref[] = old_kb_ch
+            RK.is_ctrl_down_ref[] = old_ctrl_ref
+        end
+
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test count(==(Int16(1)), MEH.tp_data_cache[0].mask_i16) == 8
+        @test count(==(Int16(1)), MEH.tp_data_cache[1].mask_i16) == 64
+        @test st1.onScrollData.currentTpIndex == 1
+        @test count(==(Int16(1)), st1.onScrollData.dataToScroll[1].dat) == 64
+        @test !(1.0f0 in mask_ts1.allowedIDs)
+        @test st1.currentDisplayedSlice == 2
+        @test haskey(LA.MATCH_GROUPS, 1)
+        @test haskey(LMW._active_lesion_db[][], "1")
+        @test any(o -> LMW.parse_lesion_id(o) == 1, LMW._lmw_observables[:lesion_ids][])
+
+        # With single-lesion auto-jump disabled, undo preserves panel slice cleanly
+        MEH.is_single_lesion_mode[] = false
+        st1.currentDisplayedSlice = 9
+        MEH.reactToDeleteLesion(MakieEvents.DeleteLesionEvent(1), states)
+        MEH.reactToUndo(MakieEvents.UndoEvent(), states)
+        @test count(==(Int16(1)), MEH.tp_data_cache[0].mask_i16) == 8
+        @test st1.onScrollData.currentTpIndex == 1
+        @test st1.currentDisplayedSlice == 9
+    finally
+        MEH.UndoStack.clear_undo!()
+        LMW._active_lesion_db[] = old_db_ref
+        LMW._lmw_observables[:lesion_ids][] = old_lids
+        LMW._lmw_observables[:active_lesion_id][] = old_act
+        empty!(MEH.tp_data_cache)
+        merge!(MEH.tp_data_cache, old_cache)
+        empty!(LA.MATCH_GROUPS)
+        merge!(LA.MATCH_GROUPS, old_matches)
+        empty!(MEH.tp_node_names)
+        merge!(MEH.tp_node_names, old_node_names)
+        MEH.current_tp_index[] = old_tp
+        MEH.current_active_lesion_id[] = old_lid
+        MEH.lymph_node_validation_mode[] = old_ln
+        MEH.mri_main_multimodal_mode[] = old_mri_main
+        MEH.is_single_lesion_mode[] = old_single
+        MEH.compare_mode[] = old_cmp
+        MEH.mri_compare_mode[] = old_mri_cmp
+        empty!(MEH.mri_compare_tps)
+        append!(MEH.mri_compare_tps, old_mri_tps)
+    end
+end
+
+@testset "Test 41: Lesion Dropdown & DB Name Updates Immediately When Anatomy Changes" begin
+    import HDF5, JSON
+
+    # 1. Pure formatting helper avoids duplicate Left/Right and skips NA/None
+    c1, f1, d1 = LMW._format_lesion_display_name(20, "Axillary Level I Lymph Node (Left)", "Left")
+    @test c1 == "Axillary Level I Lymph Node (Left)"
+    @test f1 == "Axillary Level I Lymph Node (Left)"
+    @test d1 == "20: Axillary Level I Lymph Node (Left)"
+
+    _, _, d2 = LMW._format_lesion_display_name(20, "Axillary Level I Lymph Node (Left)", "Right")
+    @test d2 == "20: Axillary Level I Lymph Node (Right)"
+
+    _, _, d3 = LMW._format_lesion_display_name(1, "urethra (UBERON)", "NA")
+    @test d3 == "1: Urethra"
+
+    _, _, d4 = LMW._format_lesion_display_name(1, "Liver", "Right")
+    @test d4 == "1: Right Liver"
+
+    @test !LMW._is_anatomy_compatible_with_location("Prostate Gland", "Distant Lymph Node (Axillary)", "Lymph Node Meta")
+    @test LMW._is_anatomy_compatible_with_location("Axillary Level I Lymph Node (Left)", "Distant Lymph Node (Axillary)", "Lymph Node Meta")
+
+    # 2. Full metadata window integration: Prostate -> Axillary Node across BaseAnatomy, Location, and stale DB heal
+    old_h5 = MEH.h5_path_ref[]
+    old_h5_save = MEH.h5_save_path_ref[]
+    old_pat = MEH.patient_id[]
+    old_tp = MEH.current_tp_index[]
+    old_cache = copy(MEH.tp_data_cache)
+    old_om = deepcopy(MEH.tp_organ_mapping)
+    old_gom = copy(MEH.global_organ_mapping[])
+    old_sn = deepcopy(MEH.tp_segment_names)
+    old_db = LMW._active_lesion_db[]
+    tmp_h5 = tempname() * "_anat_rename_test.h5"
+
+    try
+        init_annots = Dict(
+            "2" => Dict{String, Any}(
+                "_display_name" => "2: Prostate Gland",
+                "BaseAnatomy" => "prostate gland (UBERON)",
+                "Anatomic Location" => "Prostate Gland",
+                "LesionType" => "Prostate"
+            ),
+            "20" => Dict{String, Any}(
+                "_display_name" => "20: Prostate Gland",
+                "BaseAnatomy" => "prostate gland (UBERON)",
+                "Anatomic Location" => "Prostate Gland",
+                "LesionType" => "Prostate"
+            ),
+            "21" => Dict{String, Any}(
+                "_display_name" => "21: Prostate Gland",
+                "BaseAnatomy" => "Axillary Level I Lymph Node (Left)",
+                "BaseAnatomySide" => "Left",
+                "Anatomic Location" => "Distant Lymph Node (Common Iliac, Retroperitoneal, Inguinal, Supraclavicular, Axillary)",
+                "LesionType" => "Lymph Node Meta"
+            )
+        )
+        HDF5.h5open(tmp_h5, "w") do f
+            m = HDF5.create_group(f, "_meta_")
+            m["organ_mapping"] = JSON.json(Dict("0" => Dict("2" => "prostate", "20" => "prostate", "21" => "prostate")), 2)
+            m["segment_names.json"] = JSON.json(Dict("0" => Dict("2" => "Prostate Gland", "20" => "Prostate Gland", "21" => "Prostate Gland")), 2)
+            m["lesion_annotations.json"] = JSON.json(init_annots, 2)
+            cg = HDF5.create_group(f, "CENTROIDS")
+            cg["tp0_lid2"] = Int32[100, 100, 50]
+            cg["tp0_lid20"] = Int32[100, 100, 200]
+            cg["tp0_lid21"] = Int32[100, 100, 210]
+            b = HDF5.create_group(f, "BASELINE")
+            b["ct"] = zeros(Float32, 4, 4, 4)
+        end
+
+        MEH.h5_path_ref[] = ""
+        MEH.current_tp_index[] = 0
+        MEH.tp_organ_mapping[0] = Dict(2 => "prostate", 20 => "prostate", 21 => "prostate")
+        empty!(MEH.global_organ_mapping[])
+        merge!(MEH.global_organ_mapping[], MEH.tp_organ_mapping[0])
+        MEH.tp_segment_names[0] = Dict(2 => "Prostate Gland", 20 => "Prostate Gland", 21 => "Prostate Gland")
+
+        active_lesion = Observable("20: Prostate Gland")
+        lesion_ids = Observable(["2: Prostate Gland", "20: Prostate Gland", "21: Prostate Gland"])
+        win = LMW.create_metadata_window(active_lesion, lesion_ids, nothing)
+        sleep(1.5)
+
+        LMW._lmw_observables[:switch_to_hdf5](tmp_h5)
+        sleep(0.2)
+
+        menu_ba = LMW._lmw_observables[:menu_base_anat]
+        menu_sd = LMW._lmw_observables[:menu_side]
+        les_menu = LMW._lmw_observables[:les_menu]
+        fw = LMW._lmw_observables[:field_widgets]
+        db_obs = LMW._lmw_observables[:lesion_db]
+
+        # A. User selects lesion 20 and changes BaseAnatomy to Axillary Level I Lymph Node (Left)
+        active_lesion[] = "20: Prostate Gland"
+        sleep(0.05)
+        menu_ba.selection[] = "Axillary Level I Lymph Node (Left)"
+        menu_sd.selection[] = "Left"
+        @test active_lesion[] == "20: Axillary Level I Lymph Node (Left)"
+        @test les_menu.selection[] == "20: Axillary Level I Lymph Node (Left)"
+        @test any(==("20: Axillary Level I Lymph Node (Left)"), lesion_ids[])
+        @test any(==("20: Axillary Level I Lymph Node (Left)"), les_menu.options[])
+        @test !any(o -> LMW.parse_lesion_id(o) == 20 && occursin("prostate", lowercase(o)), lesion_ids[])
+        @test db_obs[]["20"]["_display_name"] == "20: Axillary Level I Lymph Node (Left)"
+        @test MEH.tp_segment_names[0][20] == "Axillary Level I Lymph Node (Left)"
+        @test MEH.tp_organ_mapping[0][20] == "Axillary Level I Lymph Node (Left)"
+
+        # B. Selecting Lesion 2 (still Prostate) and changing Type/Location updates its name away from Prostate
+        active_lesion[] = "2: Prostate Gland"
+        sleep(0.05)
+        LMW._lmw_observables[:btn_type_ln].clicks[] += 1
+        @test !occursin("prostate", lowercase(active_lesion[]))
+        @test occursin("lymph", lowercase(active_lesion[]))
+        if haskey(fw, "Anatomic Location") && fw["Anatomic Location"] isa Menu
+            LMW._set_menu_selection_string!(fw["Anatomic Location"], "Distant Lymph Node (Common Iliac, Retroperitoneal, Inguinal, Supraclavicular, Axillary)")
+            @test !occursin("prostate", lowercase(active_lesion[]))
+            @test occursin("lymph node", lowercase(active_lesion[]))
+        end
+
+        # C. Navigating to Lesion 21 (stale _display_name "21: Prostate Gland", real BaseAnatomy "Axillary Level I Lymph Node (Left)") auto-heals dropdown
+        active_lesion[] = "21: Prostate Gland"
+        sleep(0.05)
+        @test active_lesion[] == "21: Axillary Level I Lymph Node (Left)"
+        @test any(==("21: Axillary Level I Lymph Node (Left)"), lesion_ids[])
+        @test !any(o -> LMW.parse_lesion_id(o) == 21 && occursin("prostate", lowercase(o)), lesion_ids[])
+        @test MEH.tp_segment_names[0][21] == "Axillary Level I Lymph Node (Left)"
+    finally
+        MEH.h5_path_ref[] = old_h5
+        MEH.h5_save_path_ref[] = old_h5_save
+        MEH.patient_id[] = old_pat
+        MEH.current_tp_index[] = old_tp
+        empty!(MEH.tp_data_cache); merge!(MEH.tp_data_cache, old_cache)
+        empty!(MEH.tp_organ_mapping); merge!(MEH.tp_organ_mapping, old_om)
+        empty!(MEH.global_organ_mapping[]); merge!(MEH.global_organ_mapping[], old_gom)
+        empty!(MEH.tp_segment_names); merge!(MEH.tp_segment_names, old_sn)
+        LMW._active_lesion_db[] = old_db
+        try rm(tmp_h5; force=true) catch; end
+    end
+end
+
+@testset "Test 42: Newly Added & Painted Lesions Auto-Calculate SUV Metrics" begin
+    import HDF5, JSON
+
+    old_h5 = MEH.h5_path_ref[]
+    old_h5_save = MEH.h5_save_path_ref[]
+    old_pat = MEH.patient_id[]
+    old_tp = MEH.current_tp_index[]
+    old_cache = copy(MEH.tp_data_cache)
+    old_pet_cache = copy(MEH.pet_volumes_cache)
+    old_om = deepcopy(MEH.tp_organ_mapping)
+    old_gom = copy(MEH.global_organ_mapping[])
+    old_sn = deepcopy(MEH.tp_segment_names)
+    old_db = LMW._active_lesion_db[]
+    tmp_h5 = tempname() * "_new_lesion_suv_test.h5"
+
+    try
+        pet_vol = fill(1.0f0, 8, 8, 8)
+        pet_vol[3:4, 3:4, 4] .= 6.3f0
+        pet_vol[4, 4, 4] = 12.6f0      # voxels in 3:4,3:4,4: 3*6.3 + 12.6 = 31.5 -> mean 7.875 ≈ 7.9, max 12.6
+        pet_vol[5, 5, 4] = 19.2f0      # expanded voxel -> max 19.2
+        mask_vol = zeros(Int16, 8, 8, 8)
+        mask_vol[1, 1, 1] = Int16(1)   # existing lesion 1
+
+        HDF5.h5open(tmp_h5, "w") do f
+            m = HDF5.create_group(f, "_meta_")
+            m["organ_mapping"] = JSON.json(Dict("0" => Dict("1" => "prostate")), 2)
+            m["segment_names.json"] = JSON.json(Dict("0" => Dict("1" => "Prostate")), 2)
+            cg = HDF5.create_group(f, "CENTROIDS")
+            cg["tp0_lid1"] = Int32[1, 1, 1]
+            b = HDF5.create_group(f, "BASELINE")
+            b["ct"] = zeros(Float32, 8, 8, 8)
+        end
+
+        MEH.h5_path_ref[] = ""
+        MEH.current_tp_index[] = 0
+        MEH.tp_data_cache[0] = MEH.TpCacheEntry(
+            zeros(Float32, 8, 8, 8), pet_vol, mask_vol, zeros(Int8, 8, 8, 8),
+            nothing, mask_vol, mask_vol
+        )
+        MEH.pet_volumes_cache[0] = pet_vol
+        MEH.tp_organ_mapping[0] = Dict(1 => "prostate")
+        empty!(MEH.global_organ_mapping[]); merge!(MEH.global_organ_mapping[], MEH.tp_organ_mapping[0])
+        MEH.tp_segment_names[0] = Dict(1 => "Prostate")
+
+        active_lesion = Observable("1: Prostate")
+        lesion_ids = Observable(["1: Prostate"])
+        win = LMW.create_metadata_window(active_lesion, lesion_ids, nothing)
+        sleep(1.5)
+
+        LMW._lmw_observables[:switch_to_hdf5](tmp_h5)
+        sleep(0.2)
+
+        # Re-populate cache entry after switch_to_hdf5 (which only keeps synthetic volumes if present)
+        MEH.tp_data_cache[0] = MEH.TpCacheEntry(
+            zeros(Float32, 8, 8, 8), pet_vol, mask_vol, zeros(Int8, 8, 8, 8),
+            nothing, mask_vol, mask_vol
+        )
+        MEH.pet_volumes_cache[0] = pet_vol
+
+        # Simulate clicking "New" lesion -> id 2 with 0 voxels initially
+        LMW._lmw_observables[:obs_new_lesion][] += 1
+        sleep(0.2)
+        @test LMW.parse_lesion_id(active_lesion[]) == 2
+
+        fw = LMW._lmw_observables[:field_widgets]
+        db_obs = LMW._lmw_observables[:lesion_db]
+
+        # Simulate painting / Heat-GDT populating lesion 2 voxels
+        mask_vol[3:4, 3:4, 4] .= Int16(2)
+        MEH.invalidate_and_recompute_lesion_metrics_async!(2, 0, mask_vol)
+
+        # Wait for 1.5s debounce + async UI update
+        deadline = time() + 6.0
+        while time() < deadline
+            if get(get(db_obs[], "2", Dict()), "SUV max", "") == "12.6" &&
+               fw["SUV max"].displayed_string[] == "12.6"
+                break
+            end
+            sleep(0.15)
+        end
+
+        @test fw["SUV max"].displayed_string[] == "12.6"
+        @test fw["SUV mean"].displayed_string[] == "7.9"
+        @test db_obs[]["2"]["SUV max"] == "12.6"
+        @test db_obs[]["2"]["SUV mean"] == "7.9"
+        @test haskey(db_obs[]["2"], "_SUV_peak")
+        @test haskey(db_obs[]["2"], "_Volume_cc")
+
+        # Expanding lesion 2 into hotter voxel automatically updates non-zero SUV metrics too
+        mask_vol[5, 5, 4] = Int16(2)
+        MEH.invalidate_and_recompute_lesion_metrics_async!(2, 0, mask_vol)
+        deadline2 = time() + 6.0
+        while time() < deadline2
+            if fw["SUV max"].displayed_string[] == "19.2" &&
+               get(get(db_obs[], "2", Dict()), "SUV max", "") == "19.2"
+                break
+            end
+            sleep(0.15)
+        end
+
+        @test fw["SUV max"].displayed_string[] == "19.2"
+        @test db_obs[]["2"]["SUV max"] == "19.2"
+    finally
+        MEH.h5_path_ref[] = old_h5
+        MEH.h5_save_path_ref[] = old_h5_save
+        MEH.patient_id[] = old_pat
+        MEH.current_tp_index[] = old_tp
+        empty!(MEH.tp_data_cache); merge!(MEH.tp_data_cache, old_cache)
+        empty!(MEH.pet_volumes_cache); merge!(MEH.pet_volumes_cache, old_pet_cache)
+        empty!(MEH.tp_organ_mapping); merge!(MEH.tp_organ_mapping, old_om)
+        empty!(MEH.global_organ_mapping[]); merge!(MEH.global_organ_mapping[], old_gom)
+        empty!(MEH.tp_segment_names); merge!(MEH.tp_segment_names, old_sn)
+        LMW._active_lesion_db[] = old_db
+        try rm(tmp_h5; force=true) catch; end
     end
 end
