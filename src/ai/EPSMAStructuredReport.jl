@@ -521,14 +521,30 @@ function resolve_anatomical_location(lid::Integer, state::Union{AbstractDict, No
             v_num = match(r"C\d+", raw_organ, 1)
             num_str = v_num !== nothing ? v_num.match : uppercase(replace(raw_organ, r".*?(\d+).*" => s"\1"))
             clean_loc = "Cervical Vertebra $num_str"
-        elseif occursin("rib", lowercase(raw_organ))
-            m_rib = match(r"rib_([a-z]+)_(\d+)", lowercase(raw_organ))
+        elseif occursin("rib", lowercase(raw_organ)) || occursin("rib", lowercase(detailed))
+            lc_raw = lowercase(raw_organ)
+            lc_det = lowercase(detailed)
+            m_rib = match(r"(?:^|_)rib_([a-z]+)_(\d+)", lc_raw)
             if m_rib !== nothing
                 r_side = titlecase(m_rib.captures[1])
                 r_num = m_rib.captures[2]
                 clean_loc = "$(_ordinal(parse(Int, r_num))) $r_side Rib"
             else
-                clean_loc = !isempty(clean_side) ? "$clean_side Rib" : "Rib"
+                m_nv = match(r"(?:^|_)(left|right)[\s_]+rib[\s_]+(\d+)", lc_raw)
+                if m_nv !== nothing
+                    r_side = titlecase(m_nv.captures[1])
+                    r_num = m_nv.captures[2]
+                    clean_loc = "$(_ordinal(parse(Int, r_num))) $r_side Rib"
+                else
+                    m_num = match(r"\brib[\s_]+(\d+)\b", lc_det)
+                    m_num === nothing && (m_num = match(r"\brib[\s_]+(\d+)\b", lc_raw))
+                    if m_num !== nothing
+                        r_ord = _ordinal(parse(Int, m_num.captures[1]))
+                        clean_loc = !isempty(clean_side) ? "$r_ord $clean_side Rib" : "$r_ord Rib"
+                    else
+                        clean_loc = !isempty(clean_side) ? "$clean_side Rib" : "Rib"
+                    end
+                end
             end
         elseif occursin("scapula", lowercase(raw_organ))
             clean_loc = !isempty(clean_side) ? "$clean_side Scapula" : "Scapula"

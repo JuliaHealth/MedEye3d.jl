@@ -380,8 +380,8 @@ function _find_metadata_data_file(filename::String)::String
         joinpath(get(ENV, "APPDATA", ""), "MedEye3D", "assets", filename),
         joinpath(homedir(), "AppData", "Local", "Programs", "MedEye3D", "data", filename),
         joinpath(homedir(), "AppData", "Local", "Programs", "MedEye3D", "assets", filename),
-        normpath(joinpath(@__DIR__, "..", "..", "data", filename)),
         normpath(joinpath(@__DIR__, "..", "..", "assets", filename)),
+        normpath(joinpath(@__DIR__, "..", "..", "data", filename)),
         normpath(joinpath(@__DIR__, "..", "..", "extension", "data", filename))
     ]
     for c in candidates
@@ -1130,8 +1130,8 @@ function add_global_custom_option(category::String, option::String)
     @info "Persisted global custom option: [$cat] -> '$opt'"
 end
 
-function load_global_custom_fields()::Dict{String,String}
-    h5_fields = _read_meta_json_from_h5("custom_fields.json")
+function load_global_custom_fields(; h5_path::String = _get_active_h5_path())::Dict{String,String}
+    h5_fields = !isempty(h5_path) ? _read_meta_json_from_h5("custom_fields.json", h5_path) : nothing
     if !isempty(_custom_fields_cache[]) && h5_fields === nothing
         return _custom_fields_cache[]
     end
@@ -1173,8 +1173,8 @@ end
 
 # ─── Metadata Presets & Downstream Propagation ──────────────────────────────
 
-function load_metadata_presets()::Dict{String,Any}
-    h5_presets = _read_meta_json_from_h5("metadata_presets.json")
+function load_metadata_presets(; h5_path::String = _get_active_h5_path())::Dict{String,Any}
+    h5_presets = !isempty(h5_path) ? _read_meta_json_from_h5("metadata_presets.json", h5_path) : nothing
     if !isempty(_metadata_presets_cache[]) && h5_presets === nothing
         return _metadata_presets_cache[]
     end
@@ -1876,6 +1876,38 @@ end
 Look up a raw max_anatomy organ name in the JSON mapping.
 Returns a Dict with keys: "detailed", "generalized", "side", "anatomic_location", "lesion_type".
 """
+function _lookup_numbered_rib_entry(mapping::Dict{String, Any}, key::AbstractString)
+    norm = lowercase(strip(replace(string(key), r"[\s\-]+" => "_")))
+    # e.g. "nvseg_left_rib_5", "left_rib_5", "rib_left_5", "right rib 12", "left rib 10 (uberon)"
+    m = match(r"^(?:nvseg_)?(left|right)_rib_(\d{1,2})(?:_\(uberon\))?$", norm)
+    if m === nothing
+        m = match(r"^rib_(left|right)_(\d{1,2})(?:_\(uberon\))?$", norm)
+    end
+    if m !== nothing
+        num = tryparse(Int, m.captures[2])
+        if num !== nothing && 1 <= num <= 12
+            canon = "rib_$(m.captures[1])_$(num)"
+            haskey(mapping, canon) && return mapping[canon]
+        end
+    end
+    # Side-less numbered rib: "rib 5", "rib_5", "rib 10 (UBERON)"
+    m_bare = match(r"^rib_(\d{1,2})(?:_\(uberon\))?$", norm)
+    if m_bare !== nothing
+        num = tryparse(Int, m_bare.captures[1])
+        if num !== nothing && 1 <= num <= 12
+            return Dict{String, Any}(
+                "detailed" => "rib $(num) (UBERON)",
+                "generalized" => "rib (UBERON)",
+                "side" => "",
+                "anatomic_location" => "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+                "lesion_type" => "Bone Meta",
+                "anatomical_sublocation" => "Medullary Cavity (Intramedullary/Marrow)"
+            )
+        end
+    end
+    return nothing
+end
+
 function lookup_anatomy(raw_organ::AbstractString)
     isempty(raw_organ) && return nothing
     mapping = load_anatomy_mapping()
@@ -1888,6 +1920,9 @@ function lookup_anatomy(raw_organ::AbstractString)
     if haskey(mapping, stripped)
         return mapping[stripped]
     end
+    # Resolve numbered rib aliases before suffix/substring fallbacks (prevents rib 10..12 matching rib 1)
+    rib_hit = _lookup_numbered_rib_entry(mapping, key)
+    rib_hit !== nothing && return rib_hit
     # Try stripping _left/_right suffix
     for suffix in ["_left", "_right"]
         if endswith(key, suffix)
@@ -1986,16 +2021,23 @@ Handles all TS naming patterns:
 """
 function map_ts_to_anatomy(raw_ts_name::String)
     isempty(raw_ts_name) && return ("", "")
-    name_low = lowercase(strip(raw_ts_name))
+    name_low = replace(lowercase(strip(raw_ts_name)), r"^nvseg_" => "")
     side = ""
     
-    # Extract side from anywhere in name: "rib_left_4" → side="Left", core="rib__4"
+    # Extract side from anywhere in name: "rib_left_4" -> side="Left", core="rib_4";
+    # "left_rib_4" -> side="Left", core="rib_4"
     if occursin("_left", name_low)
         side = "Left"
         name_low = replace(name_low, "_left" => ""; count=1)
+    elseif startswith(name_low, "left_")
+        side = "Left"
+        name_low = replace(name_low, r"^left_" => ""; count=1)
     elseif occursin("_right", name_low)
         side = "Right"
         name_low = replace(name_low, "_right" => ""; count=1)
+    elseif startswith(name_low, "right_")
+        side = "Right"
+        name_low = replace(name_low, r"^right_" => ""; count=1)
     end
     
     # Clean up doubled/trailing underscores: "rib__4" → "rib_4"
@@ -2414,13 +2456,114 @@ function load_ln_validations(h5_path::String = _get_active_h5_path())::Dict{Stri
     return out
 end
 
+function _write_shared_meta_to_group!(
+    meta_grp,
+    db::AbstractDict;
+    custom_opts_override::Union{AbstractDict, Nothing}=nothing,
+    presets_override::Union{AbstractDict, Nothing}=nothing
+)
+    # 1. metadata_presets.json (load from disk/cache without re-opening active HDF5)
+    merged_presets = Dict{String, Any}()
+    if haskey(meta_grp, "metadata_presets.json")
+        try
+            raw_p = JSON.parse(String(read(meta_grp["metadata_presets.json"])))
+            if raw_p isa AbstractDict
+                for (k, v) in raw_p
+                    merged_presets[string(k)] = v
+                end
+            end
+        catch; end
+    end
+    for (k, v) in load_metadata_presets(; h5_path="")
+        merged_presets[string(k)] = v
+    end
+    if presets_override !== nothing
+        for (k, v) in presets_override
+            merged_presets[string(k)] = v
+        end
+    end
+    if !isempty(merged_presets)
+        if haskey(meta_grp, "metadata_presets.json")
+            delete_object(meta_grp, "metadata_presets.json")
+        end
+        meta_grp["metadata_presets.json"] = JSON.json(merged_presets, 2)
+    end
+
+    # 2. custom_options.json (existing HDF5 + disk/cache + schema-extracted DB + override)
+    merged_co = _prepare_custom_options_for_h5(db; h5_path="")
+    if haskey(meta_grp, "custom_options.json")
+        try
+            raw_co = JSON.parse(String(read(meta_grp["custom_options.json"])))
+            raw_co isa AbstractDict && _merge_option_lists!(merged_co, raw_co)
+        catch; end
+        delete_object(meta_grp, "custom_options.json")
+    end
+    if custom_opts_override !== nothing
+        _merge_option_lists!(merged_co, custom_opts_override)
+    end
+    if !isempty(merged_co)
+        _custom_opts_cache[] = _normalize_custom_opts_dict(merged_co)
+        meta_grp["custom_options.json"] = JSON.json(merged_co, 2)
+    end
+
+    # 3. custom_fields.json
+    merged_cf = Dict{String, String}()
+    if haskey(meta_grp, "custom_fields.json")
+        try
+            raw_cf = JSON.parse(String(read(meta_grp["custom_fields.json"])))
+            if raw_cf isa AbstractDict
+                for (k, v) in raw_cf
+                    merged_cf[string(k)] = string(v)
+                end
+            end
+        catch; end
+    end
+    for (k, v) in load_global_custom_fields(; h5_path="")
+        merged_cf[string(k)] = string(v)
+    end
+    if !isempty(merged_cf)
+        if haskey(meta_grp, "custom_fields.json")
+            delete_object(meta_grp, "custom_fields.json")
+        end
+        meta_grp["custom_fields.json"] = JSON.json(merged_cf, 2)
+    end
+
+    # 4. Explicit manual modification status & user
+    write_h5_modification_status!(meta_grp, true, _get_current_username())
+end
+
 """
-    save_ln_validations(db::Dict, h5_path::String = _get_active_h5_path())::Bool
-Persist per-lymph-node-area validation metadata to `_meta_/lymph_node_validations.json` in the active HDF5 file.
+    save_ln_validations(db::Dict, h5_path::String = _get_active_h5_path(); custom_opts_override=nothing, presets_override=nothing)::Bool
+Persist per-lymph-node-area validation metadata to `_meta_/lymph_node_validations.json`
+alongside shared custom options, presets, custom fields, and modification status in the active HDF5 file.
 """
-function save_ln_validations(db::Dict, h5_path::String = _get_active_h5_path())::Bool
+function save_ln_validations(
+    db::Dict,
+    h5_path::String = _get_active_h5_path();
+    custom_opts_override::Union{AbstractDict, Nothing}=nothing,
+    presets_override::Union{AbstractDict, Nothing}=nothing
+)::Bool
     ln_validation_db[] = deepcopy(Dict{String, Any}(string(k) => v for (k, v) in db))
-    return _write_meta_json_to_h5!("lymph_node_validations.json", db, h5_path)
+    ok = _write_meta_json_to_h5!("lymph_node_validations.json", db, h5_path)
+    if ok && !isempty(h5_path) && isfile(h5_path)
+        try
+            _MEH_mod = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+            lock(_MEH_mod._hdf5_io_lock) do
+                HDF5.h5open(h5_path, "r+") do file
+                    meta_grp = haskey(file, "_meta_") ? file["_meta_"] : create_group(file, "_meta_")
+                    _write_shared_meta_to_group!(
+                        meta_grp,
+                        db;
+                        custom_opts_override=custom_opts_override,
+                        presets_override=presets_override
+                    )
+                end
+            end
+        catch e
+            @warn "Failed writing shared _meta_ during LN validation save on $h5_path: $e"
+        end
+    end
+    return ok
 end
 export ln_validation_db, load_ln_validations, save_ln_validations
 
@@ -2468,11 +2611,16 @@ annotations into the active dataset HDF5 file in "r+" mode under the HDF5 IO loc
 Updates `_meta_/organ_mapping`, `_meta_/segment_names.json`, and `_meta_/lesion_annotations.json`
 (or `_meta_/lymph_node_validations.json` when in Lymph Node Validation Mode).
 """
-function persist_to_active_dataset_h5!(db::Dict, h5_path::String)
+function persist_to_active_dataset_h5!(
+    db::Dict,
+    h5_path::String;
+    custom_opts_override::Union{AbstractDict, Nothing}=nothing,
+    presets_override::Union{AbstractDict, Nothing}=nothing
+)
     (isempty(h5_path) || !isfile(h5_path)) && return
     _MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
     if isdefined(_MEH, :lymph_node_validation_mode) && _MEH.lymph_node_validation_mode[]
-        save_ln_validations(db, h5_path)
+        save_ln_validations(db, h5_path; custom_opts_override=custom_opts_override, presets_override=presets_override)
         return
     end
     lock(_MEH._hdf5_io_lock) do
@@ -2566,33 +2714,13 @@ function persist_to_active_dataset_h5!(db::Dict, h5_path::String)
                 end
                 meta_grp["lesion_annotations.json"] = JSON.json(clean_db, 2)
 
-                # 4. Also persist metadata_presets.json, custom_options.json, and custom_fields.json if populated
-                if !isempty(_metadata_presets_cache[])
-                    if haskey(meta_grp, "metadata_presets.json")
-                        delete_object(meta_grp, "metadata_presets.json")
-                    end
-                    meta_grp["metadata_presets.json"] = JSON.json(_metadata_presets_cache[], 2)
-                end
-                merged_co = _prepare_custom_options_for_h5(db; h5_path="")
-                if haskey(meta_grp, "custom_options.json")
-                    try
-                        raw_co = JSON.parse(String(read(meta_grp["custom_options.json"])))
-                        raw_co isa AbstractDict && _merge_option_lists!(merged_co, raw_co)
-                    catch; end
-                    delete_object(meta_grp, "custom_options.json")
-                end
-                if !isempty(merged_co)
-                    meta_grp["custom_options.json"] = JSON.json(merged_co, 2)
-                end
-                if !isempty(_custom_fields_cache[])
-                    if haskey(meta_grp, "custom_fields.json")
-                        delete_object(meta_grp, "custom_fields.json")
-                    end
-                    meta_grp["custom_fields.json"] = JSON.json(_custom_fields_cache[], 2)
-                end
-
-                # 5. Record explicit manual modification status & user
-                write_h5_modification_status!(meta_grp, true, _get_current_username())
+                # 4 & 5. Persist shared presets, custom dropdown options, custom fields, and modification status
+                _write_shared_meta_to_group!(
+                    meta_grp,
+                    db;
+                    custom_opts_override=custom_opts_override,
+                    presets_override=presets_override
+                )
             end
             @debug "[HDF5] Persisted lesion metadata to $h5_path"
         catch e
@@ -4443,6 +4571,8 @@ function create_metadata_window(
     save_status_text = Observable("Ready")
     save_status_color = Observable(RGBf(0.4, 0.9, 0.4))
     _xnat_upload_in_progress = Threads.Atomic{Bool}(false)
+    _pending_post_upload_persist = Ref(false)
+    local _flush_lesion!
     _lmw_observables[:save_status_text] = save_status_text
     _lmw_observables[:xnat_upload_in_progress] = _xnat_upload_in_progress
 
@@ -4454,20 +4584,28 @@ function create_metadata_window(
                     try
                         db_to_save = copy(msg.db)
                         if isdefined(_MEH, :lymph_node_validation_mode) && _MEH.lymph_node_validation_mode[]
-                            h5_active = _get_active_h5_path()
-                            if !isempty(h5_active) && isfile(h5_active)
-                                save_ln_validations(db_to_save, h5_active)
+                            if _xnat_upload_in_progress[]
+                                _pending_post_upload_persist[] = true
+                            else
+                                h5_active = _get_active_h5_path()
+                                if !isempty(h5_active) && isfile(h5_active)
+                                    save_ln_validations(db_to_save, h5_active)
+                                end
                             end
                         else
                             save_annotations(db_to_save, msg.path_json)
                             save_annotations_hdf5(db_to_save, msg.path_hdf5)
-                            try
-                                h5_active = _get_active_h5_path()
-                                if !isempty(h5_active) && isfile(h5_active)
-                                    persist_to_active_dataset_h5!(db_to_save, h5_active)
+                            if _xnat_upload_in_progress[]
+                                _pending_post_upload_persist[] = true
+                            else
+                                try
+                                    h5_active = _get_active_h5_path()
+                                    if !isempty(h5_active) && isfile(h5_active)
+                                        persist_to_active_dataset_h5!(db_to_save, h5_active)
+                                    end
+                                catch e
+                                    @warn "Active HDF5 dataset persistence failed" e
                                 end
-                            catch e
-                                @warn "Active HDF5 dataset persistence failed" e
                             end
                         end
                         # Also save measurements alongside annotations (both to HDF5 and companion JSON)
@@ -4476,14 +4614,20 @@ function create_metadata_window(
                             meas_path = replace(msg.path_json, ".json" => "_measurements.json")
                             if @isdefined(_viewer_state_ref) && _viewer_state_ref[] !== nothing
                                 obj = _viewer_state_ref[].mainForDisplayObjects
-                                try _MEH.save_measurements_to_h5(_MEH.current_tp_index[]; obj = obj) catch; end
+                                if !_xnat_upload_in_progress[]
+                                    try _MEH.save_measurements_to_h5(_MEH.current_tp_index[]; obj = obj) catch; end
+                                else
+                                    _pending_post_upload_persist[] = true
+                                end
                                 saved_spheres = filter(m -> !m.is_active, obj.measurements)
                                 saved_lines = filter(m -> !m.is_active, obj.line_measurements)
                                 if !isempty(saved_spheres) || !isempty(saved_lines)
                                     save_measurements(saved_spheres, saved_lines, meas_path)
                                 end
-                            else
+                            elseif !_xnat_upload_in_progress[]
                                 try _MEH.save_measurements_to_h5() catch; end
+                            else
+                                _pending_post_upload_persist[] = true
                             end
                         catch; end
                         if !_xnat_upload_in_progress[]
@@ -5723,7 +5867,30 @@ function create_metadata_window(
         h5_active = _get_active_h5_path()
         _MEH_mod = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
         is_ln_val = isdefined(_MEH_mod, :lymph_node_validation_mode) && _MEH_mod.lymph_node_validation_mode[]
+
+        # Flush any in-progress / debounced widget edits on the currently displayed lesion
+        # into lesion_db[] before snapshotting for persistence & XNAT upload.
+        cur_lid_live = parse_lesion_id(active_lesion_id[])
+        if cur_lid_live !== nothing && cur_lid_live > 0 && !_is_switching_case[] && @isdefined(_flush_lesion!)
+            try
+                _flush_lesion!(cur_lid_live; enqueue_async=false)
+            catch e
+                @debug "Pre-XNAT live lesion flush skipped: $e"
+            end
+        end
+
         db_snap = deepcopy(lesion_db[])
+        viewer_obj = (@isdefined(_viewer_state_ref) && _viewer_state_ref[] !== nothing) ? _viewer_state_ref[].mainForDisplayObjects : nothing
+        local_opts_snap = try
+            _prepare_custom_options_for_h5(db_snap; h5_path=h5_active)
+        catch
+            deepcopy(_custom_opts_cache[])
+        end
+        local_presets_snap = try
+            deepcopy(load_metadata_presets(; h5_path=h5_active))
+        catch
+            deepcopy(_metadata_presets_cache[])
+        end
 
         creds = _active_xnat_creds[]
         proj, subj = _resolve_save_xnat_target(h5_active, menu_xnat_proj.selection[], menu_xnat_subj.selection[])
@@ -5782,24 +5949,62 @@ function create_metadata_window(
         end
 
         if show_status
-            save_status_text[] = has_xnat ? "Flushing local HDF5 before XNAT upload..." : "Saving HDF5..."
+            save_status_text[] = has_xnat ? "Flushing local HDF5 & options before XNAT upload..." : "Saving HDF5..."
             save_status_color[] = ACCENT
         end
 
         Threads.@spawn begin
             try
+                # 1. If connected to XNAT, merge remote custom options & presets first so we never drop another user's dropdown additions
+                if has_xnat
+                    try
+                        rem_opts = XnatClient.download_custom_options_from_xnat(creds, proj, subj)
+                        if !isempty(rem_opts) && _merge_option_lists!(local_opts_snap, rem_opts)
+                            _custom_opts_cache[] = _normalize_custom_opts_dict(local_opts_snap)
+                            _save_user_disk_custom_options!(local_opts_snap)
+                        end
+                    catch e
+                        @debug "Pre-upload remote custom_options fetch failed: $e"
+                    end
+                    try
+                        rem_presets = XnatClient.download_metadata_presets_from_xnat(creds, proj, subj)
+                        if !isempty(rem_presets)
+                            for (pk, pv) in rem_presets
+                                !haskey(local_presets_snap, pk) && (local_presets_snap[pk] = pv)
+                            end
+                            _metadata_presets_cache[] = copy(local_presets_snap)
+                        end
+                    catch e
+                        @debug "Pre-upload remote metadata_presets fetch failed: $e"
+                    end
+                end
+
+                # 2. Flush all dirty segmentation masks, anatomy volumes, bone subsegments,
+                #    LesionEditsRecorder, measurements, and cross-TP matches into h5_active
                 try
                     _MEH_mod.flush_all_dirty_masks!()
-                    _MEH_mod.save_measurements_to_h5()
+                    if viewer_obj !== nothing
+                        _MEH_mod.save_measurements_to_h5(_MEH_mod.current_tp_index[]; obj = viewer_obj)
+                    else
+                        _MEH_mod.save_measurements_to_h5()
+                    end
                 catch e
                     @warn "Async mask/measurement flush failed" e
                 end
                 if !isempty(h5_active) && isfile(h5_active)
                     try
+                        LA_mod = parentmodule(@__MODULE__).LesionAssociation
+                        LA_mod.save_matches_to_h5(h5_active)
+                    catch e
+                        @debug "Match persistence skipped/failed before XNAT upload: $e"
+                    end
+                    try
                         if is_ln_val
-                            save_ln_validations(db_snap, h5_active)
+                            save_ln_validations(db_snap, h5_active; custom_opts_override=local_opts_snap, presets_override=local_presets_snap)
                         else
-                            persist_to_active_dataset_h5!(db_snap, h5_active)
+                            save_annotations(db_snap, save_path)
+                            save_annotations_hdf5(db_snap, DEFAULT_HDF5_PATH)
+                            persist_to_active_dataset_h5!(db_snap, h5_active; custom_opts_override=local_opts_snap, presets_override=local_presets_snap)
                         end
                     catch e
                         @warn "Failed persisting to active HDF5" e
@@ -5819,17 +6024,50 @@ function create_metadata_window(
                         end
                     end
 
-                    println("[SAVE-XNAT] Starting XNAT upload for $proj/$subj (edits=$(!isempty(edits_h5) && isfile(edits_h5)), main=$(isfile(h5_active)))"); flush(stdout)
+                    println("[SAVE-XNAT] Starting XNAT upload for $proj/$subj (edits=$(!isempty(edits_h5) && isfile(edits_h5)), main=$(isfile(h5_active)), custom_opts=$(length(local_opts_snap)) keys)"); flush(stdout)
                     ok_annot = XnatClient.save_annotations_to_xnat(creds, proj, subj, status_dict)
+                    ok_opts, merged_rem_opts = try
+                        XnatClient.sync_custom_options_to_xnat(creds, proj, subj, local_opts_snap)
+                    catch e
+                        @warn "Failed syncing custom_options.json to XNAT: $e"
+                        (false, local_opts_snap)
+                    end
+                    if ok_opts && !isempty(merged_rem_opts)
+                        try
+                            _custom_opts_cache[] = _normalize_custom_opts_dict(merged_rem_opts)
+                            _save_user_disk_custom_options!(merged_rem_opts)
+                        catch; end
+                    end
+                    if !isempty(local_presets_snap)
+                        try
+                            XnatClient.sync_metadata_presets_to_xnat(creds, proj, subj, local_presets_snap)
+                        catch; end
+                    end
                     # Upload compact lesion_edits HDF5 before multi-GB main HDF5
                     ok_edits = (!isempty(edits_h5) && isfile(edits_h5)) ? XnatClient.upload_lesion_edits_hdf5(creds, proj, subj, edits_h5; progress_cb=_mk_prog("edits")) : true
                     ok_h5 = isfile(h5_active) ? XnatClient.upload_preprocessed_hdf5(creds, proj, subj, h5_active; progress_cb=_mk_prog("main")) : true
-                    println("[SAVE-XNAT] Upload finished for $proj/$subj: ok_annot=$ok_annot ok_edits=$ok_edits ok_h5=$ok_h5"); flush(stdout)
+
+                    # If uploading a local repo HDF5 (e.g. data/cases/.../Pat23/preprocessed_volumes.h5),
+                    # clear any stale xnat_cache copy so reloading from XNAT won't serve older pre-edit bytes.
+                    if ok_h5 && isfile(h5_active)
+                        try
+                            cache_h5 = joinpath(XnatPreloader.get_local_cache_dir(proj, subj), "$(subj)_preprocessed.h5")
+                            if abspath(cache_h5) != abspath(h5_active) && (ispath(cache_h5) || islink(cache_h5))
+                                rm(cache_h5; force=true)
+                                meta_cache = cache_h5 * ".xnat_meta.json"
+                                isfile(meta_cache) && rm(meta_cache; force=true)
+                            end
+                        catch; end
+                    end
+
+                    println("[SAVE-XNAT] Upload finished for $proj/$subj: ok_annot=$ok_annot ok_opts=$ok_opts ok_edits=$ok_edits ok_h5=$ok_h5"); flush(stdout)
                     _xnat_upload_in_progress[] = false
                     @async begin
                         if ok_annot && ok_h5 && ok_edits
-                            save_status_text[] = "Saved to XNAT OK $(Dates.format(Dates.now(), "HH:MM:SS"))"
-                            save_status_color[] = RGBf(0.4, 0.9, 0.4)
+                            save_status_text[] = ok_opts ?
+                                "Saved to XNAT OK $(Dates.format(Dates.now(), "HH:MM:SS"))" :
+                                "Saved HDF5 to XNAT (custom options sync failed)"
+                            save_status_color[] = ok_opts ? RGBf(0.4, 0.9, 0.4) : RGBf(0.95, 0.75, 0.2)
                             u_disp = isempty(mod_users_display) ? mod_user : mod_users_display
                             xnat_subject_status_text[] = is_mod ? "Status: PROCESSED [Modified by $u_disp]" : "Status: PREPROCESSED [Unmodified]"
                             xnat_subject_status_color[] = is_mod ? RGBf(0.4, 0.9, 0.4) : RGBf(0.9, 0.8, 0.2)
@@ -5849,7 +6087,7 @@ function create_metadata_window(
                                 end
                             end
                         else
-                            save_status_text[] = "XNAT Upload Failed (a=$(ok_annot ? "✓" : "✗") e=$(ok_edits ? "✓" : "✗") m=$(ok_h5 ? "✓" : "✗"))"
+                            save_status_text[] = "XNAT Upload Partial/Failed (a=$(ok_annot ? "✓" : "✗") o=$(ok_opts ? "✓" : "✗") e=$(ok_edits ? "✓" : "✗") m=$(ok_h5 ? "✓" : "✗"))"
                             save_status_color[] = RGBf(0.9, 0.2, 0.2)
                         end
                     end
@@ -5862,6 +6100,20 @@ function create_metadata_window(
             finally
                 if has_xnat
                     _xnat_upload_in_progress[] = false
+                    if _pending_post_upload_persist[]
+                        _pending_post_upload_persist[] = false
+                        try
+                            h5_cur = _get_active_h5_path()
+                            if !isempty(h5_cur) && isfile(h5_cur)
+                                cur_db = deepcopy(lesion_db[])
+                                if isdefined(_MEH_mod, :lymph_node_validation_mode) && _MEH_mod.lymph_node_validation_mode[]
+                                    save_ln_validations(cur_db, h5_cur)
+                                else
+                                    persist_to_active_dataset_h5!(cur_db, h5_cur)
+                                end
+                            end
+                        catch; end
+                    end
                 end
             end
         end
@@ -5936,6 +6188,53 @@ function create_metadata_window(
                 close_xnat_login_window()
             end
         end
+    end
+
+    function _pull_and_merge_remote_shared_options!(creds, proj::String, subj::String; async_ui_sync::Bool=true)::Bool
+        creds === nothing && return false
+        opts_changed = false
+        try
+            rem_opts = XnatClient.download_custom_options_from_xnat(creds, proj, subj)
+            if !isempty(rem_opts)
+                cur_opts = load_custom_options(; persist_new_from_h5=false)
+                merged_opts = deepcopy(cur_opts)
+                if _merge_option_lists!(merged_opts, rem_opts)
+                    _custom_opts_cache[] = _normalize_custom_opts_dict(merged_opts)
+                    _save_user_disk_custom_options!(merged_opts)
+                    opts_changed = true
+                end
+            end
+        catch; end
+        try
+            rem_presets = XnatClient.download_metadata_presets_from_xnat(creds, proj, subj)
+            if !isempty(rem_presets)
+                cur_p = copy(load_metadata_presets(; h5_path=""))
+                p_changed = false
+                for (pk, pv) in rem_presets
+                    if !haskey(cur_p, pk) && pv isa AbstractDict
+                        cur_p[pk] = pv
+                        p_changed = true
+                    end
+                end
+                if p_changed
+                    _metadata_presets_cache[] = cur_p
+                    for p in [GLOBAL_METADATA_PRESETS_PATH, get_metadata_presets_path()]
+                        try
+                            mkpath(dirname(p))
+                            open(p, "w") do f
+                                JSON.print(f, cur_p, 4)
+                            end
+                        catch; end
+                    end
+                end
+            end
+        catch; end
+        if opts_changed && async_ui_sync
+            @async try
+                _sync_case_custom_options!(_get_active_h5_path(), lesion_db[])
+            catch; end
+        end
+        return opts_changed
     end
 
     function _load_patient_direct(proj::String, subj::String; force_xnat_download::Bool=false)
@@ -6014,6 +6313,7 @@ function create_metadata_window(
                         xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
                         _set_xnat_progress!(50.0, "Found local repo HDF5 for $short_pat ($(round(filesize(use_h5)/1048576, digits=1)) MB)...")
                         _switch_to_hdf5!(use_h5)
+                        creds !== nothing && Threads.@spawn _pull_and_merge_remote_shared_options!(creds, proj, subj; async_ui_sync=true)
                         return
                     end
                     println("[XNAT] Patient '$subj' preprocessed HDF5 found in local xnat_cache: $freshest_local"); flush(stdout)
@@ -6021,6 +6321,7 @@ function create_metadata_window(
                     xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
                     _set_xnat_progress!(50.0, "Found cached HDF5 for $short_pat ($(round(filesize(freshest_local)/1048576, digits=1)) MB)...")
                     _switch_to_hdf5!(freshest_local)
+                    creds !== nothing && Threads.@spawn _pull_and_merge_remote_shared_options!(creds, proj, subj; async_ui_sync=true)
                     return
                 end
             end
@@ -6057,6 +6358,7 @@ function create_metadata_window(
                         edits_dest = joinpath(dirname(target_h5), base == "preprocessed_volumes" ? "lesion_edits.h5" : "$(base)_lesion_edits.h5")
                         XnatClient.download_lesion_edits_hdf5(creds, proj, subj, edits_dest; force=dl_force)
                     catch; end
+                    _pull_and_merge_remote_shared_options!(creds, proj, subj; async_ui_sync=false)
                     @async begin
                         mb_final = round(filesize(target_h5) / 1048576.0, digits=1)
                         _set_xnat_progress!(50.0, "Downloaded $subj ($(mb_final) MB) — initializing viewer...")
@@ -11084,8 +11386,12 @@ function create_metadata_window(
         if reg_status !== nothing && String(reg_status) != "UNREVIEWED"
             d["RegistrationQC"] = String(reg_status)
         end
-        if !isempty(tb_reg_comment.stored_string[])
-            d["RegistrationComment"] = tb_reg_comment.stored_string[]
+        reg_comm_val = _safe_strip(tb_reg_comment.displayed_string[])
+        if isempty(reg_comm_val)
+            reg_comm_val = _safe_strip(tb_reg_comment.stored_string[])
+        end
+        if !isempty(reg_comm_val)
+            d["RegistrationComment"] = reg_comm_val
         end
         
         ba_sel = menu_base_anat.selection[]
@@ -11287,7 +11593,7 @@ function create_metadata_window(
         end
     end
 
-    function _flush_lesion!(lid::Int)
+    function _flush_lesion!(lid::Int; enqueue_async::Bool=true)
         (lid <= 0 || _is_applying_state[] || _apply_state_failed[]) && return
         canonical_key = string(lid)
         snap_state = collect_state()
@@ -11315,6 +11621,7 @@ function create_metadata_window(
             _is_autosaving[] = false
         end
         _db_dirty[] = true
+        enqueue_async || return
         try
             h5_target = DEFAULT_HDF5_PATH
             try

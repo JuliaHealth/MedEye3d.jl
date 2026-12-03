@@ -26,10 +26,15 @@ export list_projects,
        download_file,
        upload_file,
        ensure_subject_resource,
+       ensure_project_resource,
        download_preprocessed_hdf5,
        upload_preprocessed_hdf5,
        download_lesion_edits_hdf5,
        upload_lesion_edits_hdf5,
+       download_custom_options_from_xnat,
+       sync_custom_options_to_xnat,
+       download_metadata_presets_from_xnat,
+       sync_metadata_presets_to_xnat,
        save_annotations_to_xnat,
        resolve_project_id,
        resolve_subject_label,
@@ -701,6 +706,45 @@ end
     return (endswith(low, ".h5") || endswith(low, ".hdf5")) && !occursin("lesion_edits", low)
 end
 
+function _pick_best_medeye3d_file(results::AbstractVector, pred::Function, preferred_fname::AbstractString="")
+    matches = [r for r in results if pred(get(r, "Name", ""))]
+    isempty(matches) && return nothing
+    if !isempty(preferred_fname)
+        pref_low = lowercase(strip(String(preferred_fname)))
+        idx = findfirst(r -> lowercase(strip(string(get(r, "Name", "")))) == pref_low, matches)
+        idx !== nothing && return matches[idx]
+    end
+    return first(matches)
+end
+
+"""
+    ensure_project_resource(creds::XnatCredentials, project_id, resource_name) -> Bool
+
+Creates the specified resource folder at the XNAT project level if it does not yet exist.
+Returns false cleanly when disallowed (e.g., HTTP 403/404) without throwing.
+"""
+function ensure_project_resource(creds::XnatCredentials, project_id::AbstractString, resource_name::AbstractString)::Bool
+    p = resolve_project_id(project_id)
+    r = strip(String(resource_name))
+    (isempty(p) || isempty(r)) && return false
+    res_data = _xnat_get_json(creds, "/data/projects/$p/resources?format=json"; timeout=6.0)
+    if res_data !== nothing && haskey(res_data, "ResultSet") && haskey(res_data["ResultSet"], "Result")
+        for item in res_data["ResultSet"]["Result"]
+            lbl = string(get(item, "label", get(item, "Name", "")))
+            lbl == r && return true
+        end
+    end
+    res_url = "$(creds.server_url)/data/projects/$p/resources/$r"
+    headers, _ = XnatAuth.get_session_headers(creds)
+    try
+        buf = IOBuffer()
+        resp = Downloads.request(res_url; method="PUT", headers=headers, output=buf, timeout=8.0, downloader=Downloads.Downloader(grace=0.0))
+        return resp.status in (200, 201)
+    catch
+        return false
+    end
+end
+
 const _HTTP_MONTHS = Dict{String, Int}(
     "jan"=>1, "feb"=>2, "mar"=>3, "apr"=>4, "may"=>5, "jun"=>6,
     "jul"=>7, "aug"=>8, "sep"=>9, "oct"=>10, "nov"=>11, "dec"=>12
@@ -815,17 +859,17 @@ function get_remote_preprocessed_info(
     end
 
     # 1. Subject-level MEDEYE3D resource
+    pref_fname = "$(s)_preprocessed.h5"
     medeye_files = _xnat_get_json(creds, "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files?format=json"; timeout=8.0)
     if medeye_files !== nothing && haskey(medeye_files, "ResultSet") && haskey(medeye_files["ResultSet"], "Result")
-        for r in medeye_files["ResultSet"]["Result"]
+        r = _pick_best_medeye3d_file(medeye_files["ResultSet"]["Result"], _is_preprocessed_h5_filename, pref_fname)
+        if r !== nothing
             fn = get(r, "Name", "")
-            if _is_preprocessed_h5_filename(fn)
-                remote_sz = something(tryparse(Int64, string(get(r, "Size", "0"))), Int64(0))
-                remote_digest = lowercase(strip(string(get(r, "digest", ""))))
-                uri = get(r, "URI", "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$fn")
-                ts_utc = _fetch_status_ts()
-                return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=ts_utc, uri=uri)
-            end
+            remote_sz = something(tryparse(Int64, string(get(r, "Size", "0"))), Int64(0))
+            remote_digest = lowercase(strip(string(get(r, "digest", ""))))
+            uri = get(r, "URI", "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$fn")
+            ts_utc = _fetch_status_ts()
+            return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=ts_utc, uri=uri)
         end
     end
 
@@ -835,15 +879,14 @@ function get_remote_preprocessed_info(
         isempty(exp_id) && continue
         exp_files = _xnat_get_json(creds, "/data/experiments/$exp_id/resources/MEDEYE3D/files?format=json"; timeout=8.0)
         if exp_files !== nothing && haskey(exp_files, "ResultSet") && haskey(exp_files["ResultSet"], "Result")
-            for r in exp_files["ResultSet"]["Result"]
+            r = _pick_best_medeye3d_file(exp_files["ResultSet"]["Result"], _is_preprocessed_h5_filename, pref_fname)
+            if r !== nothing
                 fn = get(r, "Name", "")
-                if _is_preprocessed_h5_filename(fn)
-                    remote_sz = something(tryparse(Int64, string(get(r, "Size", "0"))), Int64(0))
-                    remote_digest = lowercase(strip(string(get(r, "digest", ""))))
-                    uri = get(r, "URI", "/data/experiments/$exp_id/resources/MEDEYE3D/files/$fn")
-                    ts_utc = _fetch_status_ts()
-                    return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=ts_utc, uri=uri)
-                end
+                remote_sz = something(tryparse(Int64, string(get(r, "Size", "0"))), Int64(0))
+                remote_digest = lowercase(strip(string(get(r, "digest", ""))))
+                uri = get(r, "URI", "/data/experiments/$exp_id/resources/MEDEYE3D/files/$fn")
+                ts_utc = _fetch_status_ts()
+                return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=ts_utc, uri=uri)
             end
         end
     end
@@ -939,7 +982,8 @@ function _download_from_medeye3d_resource(
     local_dest::AbstractString,
     filename_pred::Function;
     force::Bool=false,
-    progress_cb::Union{Function, Nothing}=nothing
+    progress_cb::Union{Function, Nothing}=nothing,
+    preferred_fname::AbstractString=""
 )::Bool
     dest_path = String(local_dest)
     p = resolve_project_id(project_id)
@@ -973,17 +1017,16 @@ function _download_from_medeye3d_resource(
     if medeye_files !== nothing
         try
             results = medeye_files["ResultSet"]["Result"]
-            for r in results
+            r = _pick_best_medeye3d_file(results, filename_pred, preferred_fname)
+            if r !== nothing
                 fn = get(r, "Name", "")
-                if filename_pred(fn)
-                    remote_sz = tryparse(Int64, string(get(r, "Size", "0")))
-                    remote_dig = string(get(r, "digest", ""))
-                    uri = get(r, "URI", "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$fn")
-                    _should_skip_existing(remote_sz, remote_dig) && return true
-                    if download_file(creds, uri, dest_path; progress_cb=progress_cb)
-                        !isempty(remote_dig) && _write_local_xnat_meta(dest_path, remote_dig)
-                        return true
-                    end
+                remote_sz = tryparse(Int64, string(get(r, "Size", "0")))
+                remote_dig = string(get(r, "digest", ""))
+                uri = get(r, "URI", "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$fn")
+                _should_skip_existing(remote_sz, remote_dig) && return true
+                if download_file(creds, uri, dest_path; progress_cb=progress_cb)
+                    !isempty(remote_dig) && _write_local_xnat_meta(dest_path, remote_dig)
+                    return true
                 end
             end
         catch; end
@@ -996,18 +1039,17 @@ function _download_from_medeye3d_resource(
         isempty(exp_id) && continue
         exp_files = _xnat_get_json(creds, "/data/experiments/$exp_id/resources/MEDEYE3D/files?format=json")
         if exp_files !== nothing && haskey(exp_files, "ResultSet") && haskey(exp_files["ResultSet"], "Result")
-            for r in exp_files["ResultSet"]["Result"]
+            r = _pick_best_medeye3d_file(exp_files["ResultSet"]["Result"], filename_pred, preferred_fname)
+            if r !== nothing
                 fn = get(r, "Name", "")
-                if filename_pred(fn)
-                    remote_sz = tryparse(Int64, string(get(r, "Size", "0")))
-                    remote_dig = string(get(r, "digest", ""))
-                    uri = get(r, "URI", "/data/experiments/$exp_id/resources/MEDEYE3D/files/$fn")
-                    _should_skip_existing(remote_sz, remote_dig) && return true
-                    println("[XNAT] Downloading $fn from experiment $exp_id")
-                    if download_file(creds, uri, dest_path; progress_cb=progress_cb)
-                        !isempty(remote_dig) && _write_local_xnat_meta(dest_path, remote_dig)
-                        return true
-                    end
+                remote_sz = tryparse(Int64, string(get(r, "Size", "0")))
+                remote_dig = string(get(r, "digest", ""))
+                uri = get(r, "URI", "/data/experiments/$exp_id/resources/MEDEYE3D/files/$fn")
+                _should_skip_existing(remote_sz, remote_dig) && return true
+                println("[XNAT] Downloading $fn from experiment $exp_id")
+                if download_file(creds, uri, dest_path; progress_cb=progress_cb)
+                    !isempty(remote_dig) && _write_local_xnat_meta(dest_path, remote_dig)
+                    return true
                 end
             end
         end
@@ -1030,7 +1072,9 @@ function download_preprocessed_hdf5(
     force::Bool=false,
     progress_cb::Union{Function, Nothing}=nothing
 )::Bool
-    return _download_from_medeye3d_resource(creds, project_id, subject_id, local_dest, _is_preprocessed_h5_filename; force=force, progress_cb=progress_cb)
+    p = resolve_project_id(project_id)
+    s = resolve_subject_label(creds, p, subject_id)
+    return _download_from_medeye3d_resource(creds, p, s, local_dest, _is_preprocessed_h5_filename; force=force, progress_cb=progress_cb, preferred_fname="$(s)_preprocessed.h5")
 end
 
 """
@@ -1046,7 +1090,32 @@ function download_lesion_edits_hdf5(
     force::Bool=false,
     progress_cb::Union{Function, Nothing}=nothing
 )::Bool
-    return _download_from_medeye3d_resource(creds, project_id, subject_id, local_dest, _is_lesion_edits_h5_filename; force=force, progress_cb=progress_cb)
+    p = resolve_project_id(project_id)
+    s = resolve_subject_label(creds, p, subject_id)
+    return _download_from_medeye3d_resource(creds, p, s, local_dest, _is_lesion_edits_h5_filename; force=force, progress_cb=progress_cb, preferred_fname="$(s)_lesion_edits.h5")
+end
+
+function _resolve_upload_target_fname(
+    creds::XnatCredentials,
+    files_endpoint::AbstractString,
+    default_fname::AbstractString,
+    filename_pred::Union{Function, Nothing}
+)::String
+    filename_pred === nothing && return String(default_fname)
+    files_json = _xnat_get_json(creds, files_endpoint; timeout=6.0)
+    if files_json !== nothing && haskey(files_json, "ResultSet") && haskey(files_json["ResultSet"], "Result")
+        results = files_json["ResultSet"]["Result"]
+        pref_low = lowercase(strip(String(default_fname)))
+        has_pref = any(r -> lowercase(strip(string(get(r, "Name", "")))) == pref_low, results)
+        if !has_pref
+            best = _pick_best_medeye3d_file(results, filename_pred, default_fname)
+            if best !== nothing
+                existing_name = strip(string(get(best, "Name", "")))
+                !isempty(existing_name) && return existing_name
+            end
+        end
+    end
+    return String(default_fname)
 end
 
 function _upload_to_medeye3d_resource(
@@ -1055,7 +1124,8 @@ function _upload_to_medeye3d_resource(
     subject_id::AbstractString,
     local_h5::AbstractString,
     subject_remote_fname::AbstractString;
-    progress_cb::Union{Function, Nothing}=nothing
+    progress_cb::Union{Function, Nothing}=nothing,
+    filename_pred::Union{Function, Nothing}=nothing
 )::Bool
     h5_path = String(local_h5)
     !isfile(h5_path) && return false
@@ -1064,7 +1134,13 @@ function _upload_to_medeye3d_resource(
 
     # 1. Try subject-level resource
     if ensure_subject_resource(creds, p, s, "MEDEYE3D")
-        remote_url = "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$(subject_remote_fname)?overwrite=true&inbody=true"
+        target_fname = _resolve_upload_target_fname(
+            creds,
+            "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files?format=json",
+            subject_remote_fname,
+            filename_pred
+        )
+        remote_url = "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$(target_fname)?overwrite=true&inbody=true"
         if upload_file(creds, remote_url, h5_path; progress_cb=progress_cb)
             return true
         end
@@ -1082,7 +1158,12 @@ function _upload_to_medeye3d_resource(
             Downloads.request(res_url; method="PUT", headers=headers, timeout=10.0, downloader=Downloads.Downloader(grace=0.0))
         catch; end
 
-        fname = basename(h5_path)
+        fname = _resolve_upload_target_fname(
+            creds,
+            "/data/experiments/$exp_id/resources/MEDEYE3D/files?format=json",
+            subject_remote_fname,
+            filename_pred
+        )
         remote_url = "/data/experiments/$exp_id/resources/MEDEYE3D/files/$(fname)?overwrite=true&inbody=true"
         return upload_file(creds, remote_url, h5_path; progress_cb=progress_cb)
     end
@@ -1095,6 +1176,7 @@ end
     upload_preprocessed_hdf5(creds::XnatCredentials, project_id, subject_id, local_h5; progress_cb=nothing) -> Bool
 
 Uploads preprocessed HDF5 to `/data/projects/{proj}/subjects/{subj}/resources/MEDEYE3D/files/{subj}_preprocessed.h5?overwrite=true`,
+overwriting an existing non-canonical preprocessed HDF5 filename when present so stale duplicates are avoided,
 or falls back to matching imaging session experiment resource if subject-level resource creation is disallowed.
 """
 function upload_preprocessed_hdf5(
@@ -1106,7 +1188,7 @@ function upload_preprocessed_hdf5(
 )::Bool
     p = resolve_project_id(project_id)
     s = resolve_subject_label(creds, p, subject_id)
-    ok = _upload_to_medeye3d_resource(creds, p, s, local_h5, "$(s)_preprocessed.h5"; progress_cb=progress_cb)
+    ok = _upload_to_medeye3d_resource(creds, p, s, local_h5, "$(s)_preprocessed.h5"; progress_cb=progress_cb, filename_pred=_is_preprocessed_h5_filename)
     if ok && isfile(local_h5)
         dig = _compute_local_md5(local_h5)
         !isempty(dig) && _write_local_xnat_meta(
@@ -1132,7 +1214,7 @@ function upload_lesion_edits_hdf5(
 )::Bool
     p = resolve_project_id(project_id)
     s = resolve_subject_label(creds, p, subject_id)
-    return _upload_to_medeye3d_resource(creds, p, s, local_edits_h5, "$(s)_lesion_edits.h5"; progress_cb=progress_cb)
+    return _upload_to_medeye3d_resource(creds, p, s, local_edits_h5, "$(s)_lesion_edits.h5"; progress_cb=progress_cb, filename_pred=_is_lesion_edits_h5_filename)
 end
 
 """
@@ -1192,6 +1274,179 @@ function save_annotations_to_xnat(
     end
 
     return status_ok
+end
+
+function _merge_custom_options_dicts!(dest::Dict{String, Any}, src::AbstractDict)::Dict{String, Any}
+    for (raw_k, raw_v) in src
+        k = string(raw_k)
+        (k == "_version" || k == "version") && continue
+        items = raw_v isa AbstractVector ? raw_v : (raw_v isa AbstractString ? Any[raw_v] : Any[])
+        isempty(items) && continue
+        cur_raw = get(dest, k, Any[])
+        cur = cur_raw isa AbstractVector ? Any[string(x) for x in cur_raw if !isempty(strip(string(x)))] : Any[]
+        for item in items
+            s = String(strip(string(item)))
+            (isempty(s) || lowercase(s) in ("- select -", "(none)")) && continue
+            if !(s in cur)
+                push!(cur, s)
+            end
+        end
+        if !isempty(cur)
+            dest[k] = cur
+        end
+    end
+    return dest
+end
+
+function _merge_metadata_presets_dicts!(dest::Dict{String, Any}, src::AbstractDict; overwrite::Bool=false)::Dict{String, Any}
+    for (raw_k, raw_v) in src
+        k = string(raw_k)
+        raw_v isa AbstractDict || continue
+        if overwrite || !haskey(dest, k)
+            inner = Dict{String, Any}()
+            for (fk, fv) in raw_v
+                inner[string(fk)] = fv
+            end
+            dest[k] = inner
+        end
+    end
+    return dest
+end
+
+function _download_xnat_shared_json(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString,
+    filename::AbstractString,
+    merge_fn!::Function
+)::Dict{String, Any}
+    out = Dict{String, Any}()
+    p = resolve_project_id(project_id)
+    isempty(p) && return out
+    proj_j = _xnat_get_json(creds, "/data/projects/$p/resources/MEDEYE3D/files/$filename"; timeout=5.0)
+    proj_j isa AbstractDict && merge_fn!(out, proj_j)
+    if !isempty(strip(String(subject_id)))
+        s = resolve_subject_label(creds, p, subject_id)
+        if !isempty(s)
+            subj_j = _xnat_get_json(creds, "/data/projects/$p/subjects/$s/resources/ANNOTATIONS/files/$filename"; timeout=5.0)
+            subj_j isa AbstractDict && merge_fn!(out, subj_j)
+        end
+    end
+    return out
+end
+
+function _sync_xnat_shared_json(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString,
+    local_data::AbstractDict,
+    filename::AbstractString,
+    download_fn::Function,
+    merge_remote!::Function,
+    merge_local!::Function
+)::Tuple{Bool, Dict{String, Any}}
+    p = resolve_project_id(project_id)
+    s = resolve_subject_label(creds, p, subject_id)
+    merged = Dict{String, Any}()
+    try
+        rem = download_fn(creds, p, s)
+        merge_remote!(merged, rem)
+    catch; end
+    merge_local!(merged, local_data)
+
+    tmp_json = tempname() * ".json"
+    subj_ok = false
+    proj_ok = false
+    try
+        open(tmp_json, "w") do io
+            JSON.print(io, merged, 2)
+        end
+        if !isempty(s) && ensure_subject_resource(creds, p, s, "ANNOTATIONS")
+            subj_ok = upload_file(
+                creds,
+                "/data/projects/$p/subjects/$s/resources/ANNOTATIONS/files/$(filename)?overwrite=true&inbody=true",
+                tmp_json;
+                content_type="application/json"
+            )
+        end
+        if !isempty(p) && ensure_project_resource(creds, p, "MEDEYE3D")
+            proj_ok = upload_file(
+                creds,
+                "/data/projects/$p/resources/MEDEYE3D/files/$(filename)?overwrite=true&inbody=true",
+                tmp_json;
+                content_type="application/json"
+            )
+        end
+    finally
+        try rm(tmp_json, force=true) catch end
+    end
+    return (subj_ok || proj_ok, merged)
+end
+
+"""
+    download_custom_options_from_xnat(creds, project_id, subject_id="") -> Dict{String, Any}
+
+Fetches and merges `custom_options.json` from project-level `MEDEYE3D` and subject-level `ANNOTATIONS` resources.
+"""
+function download_custom_options_from_xnat(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString=""
+)::Dict{String, Any}
+    return _download_xnat_shared_json(creds, project_id, subject_id, "custom_options.json", _merge_custom_options_dicts!)
+end
+
+"""
+    sync_custom_options_to_xnat(creds, project_id, subject_id, local_opts) -> (ok::Bool, merged::Dict{String, Any})
+
+Merges remote and local manually added dropdown options (`custom_options.json`) and uploads the merged
+dictionary to subject `ANNOTATIONS` and (best-effort) project `MEDEYE3D` resources.
+"""
+function sync_custom_options_to_xnat(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString,
+    local_opts::AbstractDict
+)::Tuple{Bool, Dict{String, Any}}
+    return _sync_xnat_shared_json(
+        creds, project_id, subject_id, local_opts, "custom_options.json",
+        download_custom_options_from_xnat,
+        _merge_custom_options_dicts!,
+        _merge_custom_options_dicts!
+    )
+end
+
+"""
+    download_metadata_presets_from_xnat(creds, project_id, subject_id="") -> Dict{String, Any}
+
+Fetches and merges `metadata_presets.json` from project-level `MEDEYE3D` and subject-level `ANNOTATIONS` resources.
+"""
+function download_metadata_presets_from_xnat(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString=""
+)::Dict{String, Any}
+    return _download_xnat_shared_json(creds, project_id, subject_id, "metadata_presets.json", (d, s) -> _merge_metadata_presets_dicts!(d, s; overwrite=true))
+end
+
+"""
+    sync_metadata_presets_to_xnat(creds, project_id, subject_id, local_presets) -> (ok::Bool, merged::Dict{String, Any})
+
+Merges remote and local metadata presets (`metadata_presets.json`) and uploads to subject `ANNOTATIONS`
+and (best-effort) project `MEDEYE3D` resources.
+"""
+function sync_metadata_presets_to_xnat(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString,
+    local_presets::AbstractDict
+)::Tuple{Bool, Dict{String, Any}}
+    return _sync_xnat_shared_json(
+        creds, project_id, subject_id, local_presets, "metadata_presets.json",
+        download_metadata_presets_from_xnat,
+        (d, s) -> _merge_metadata_presets_dicts!(d, s; overwrite=false),
+        (d, s) -> _merge_metadata_presets_dicts!(d, s; overwrite=true)
+    )
 end
 
 """

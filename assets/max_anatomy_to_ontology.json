@@ -560,192 +560,192 @@
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_1": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 1 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_2": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 2 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_3": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 3 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_4": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 4 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_5": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 5 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_6": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 6 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_7": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 7 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_8": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 8 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_9": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 9 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_10": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 10 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_11": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 11 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_left_12": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 12 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Left",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_1": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 1 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_2": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 2 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_3": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 3 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_4": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 4 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_5": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 5 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_6": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 6 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_7": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 7 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_8": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 8 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_9": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 9 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_10": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 10 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_11": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 11 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
     "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
   },
   "rib_right_12": {
-    "detailed": "rib (UBERON)",
-    "generalized": "",
+    "detailed": "rib 12 (UBERON)",
+    "generalized": "rib (UBERON)",
     "side": "Right",
     "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
     "lesion_type": "Bone Meta",
@@ -4610,5 +4610,205 @@
     "lesion_type": "Physiological Uptake",
     "anatomical_sublocation": "Pituitary Gland",
     "clinical_significance": "Benign / Physiological PSMA Uptake (Pituitary Gland)"
+  },
+  "nvseg_left_rib_1": {
+    "detailed": "rib 1 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_2": {
+    "detailed": "rib 2 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_3": {
+    "detailed": "rib 3 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_4": {
+    "detailed": "rib 4 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_5": {
+    "detailed": "rib 5 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_6": {
+    "detailed": "rib 6 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_7": {
+    "detailed": "rib 7 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_8": {
+    "detailed": "rib 8 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_9": {
+    "detailed": "rib 9 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_10": {
+    "detailed": "rib 10 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_11": {
+    "detailed": "rib 11 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_left_rib_12": {
+    "detailed": "rib 12 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Left",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_1": {
+    "detailed": "rib 1 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_2": {
+    "detailed": "rib 2 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_3": {
+    "detailed": "rib 3 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_4": {
+    "detailed": "rib 4 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_5": {
+    "detailed": "rib 5 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_6": {
+    "detailed": "rib 6 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_7": {
+    "detailed": "rib 7 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_8": {
+    "detailed": "rib 8 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_9": {
+    "detailed": "rib 9 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_10": {
+    "detailed": "rib 10 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_11": {
+    "detailed": "rib 11 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "nvseg_right_rib_12": {
+    "detailed": "rib 12 (UBERON)",
+    "generalized": "rib (UBERON)",
+    "side": "Right",
+    "anatomic_location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+    "lesion_type": "Bone Meta",
+    "anatomical_sublocation": "Medullary Cavity (Intramedullary/Marrow)"
+  },
+  "superior_mesenteric_artery": {
+    "detailed": "superior mesenteric artery (UBERON)",
+    "generalized": "artery (UBERON)",
+    "side": "",
+    "anatomic_location": "Abdomen & Pelvis (Viscera)",
+    "lesion_type": "Organ Meta",
+    "anatomical_sublocation": ""
   }
 }

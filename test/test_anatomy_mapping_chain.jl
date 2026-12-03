@@ -4,6 +4,8 @@
 
 using JSON
 using Test
+using MedEye3d
+import MedEye3d.LesionMetadataWindow as LMW
 
 @testset "Anatomy Mapping Chain" begin
     mapping = JSON.parsefile("assets/max_anatomy_to_ontology.json")
@@ -147,6 +149,83 @@ using Test
             @test entry !== nothing
             if entry !== nothing
                 @test get(entry, "lesion_type", "") == "Technical Artifact"
+            end
+        end
+    end
+
+    @testset "Numbered ribs map to specific UBERON rib terms" begin
+        # 1. Resolved ontology path prefers assets/ over stale data/ copies
+        resolved_path = normpath(LMW.get_anatomy_mapping_path())
+        @test endswith(resolved_path, joinpath("assets", "max_anatomy_to_ontology.json"))
+
+        # 2. FoundationalAnatomy.csv contains every numbered rib term
+        csv_terms = Set{String}()
+        open("assets/FoundationalAnatomy.csv", "r") do io
+            for line in eachline(io)
+                comma = findfirst(',', line)
+                comma === nothing && continue
+                term = strip(line[1:prevind(line, comma)])
+                push!(csv_terms, term)
+            end
+        end
+        @test "rib (UBERON)" in csv_terms
+
+        # Empty cache so lookup_anatomy reads updated file cleanly
+        empty!(LMW._anatomy_mapping_cache[])
+
+        for n in 1:12
+            expected_det = "rib $(n) (UBERON)"
+            @test expected_det in csv_terms
+            for (side_low, side_cap) in (("left", "Left"), ("right", "Right"))
+                for key in ("rib_$(side_low)_$(n)", "nvseg_$(side_low)_rib_$(n)")
+                    @test haskey(mapping, key)
+                    entry = mapping[key]
+                    @test entry["detailed"] == expected_det
+                    @test entry["generalized"] == "rib (UBERON)"
+                    @test entry["side"] == side_cap
+                    @test entry["lesion_type"] == "Bone Meta"
+
+                    lk = LMW.lookup_anatomy(key)
+                    @test lk !== nothing
+                    @test lk["detailed"] == expected_det
+                    @test lk["generalized"] == "rib (UBERON)"
+                    @test lk["side"] == side_cap
+                end
+            end
+
+            # Side-less and alias lookups (especially 10/11/12 not collapsing to rib 1)
+            lk_bare = LMW.lookup_anatomy("rib $(n)")
+            @test lk_bare !== nothing
+            @test lk_bare["detailed"] == expected_det
+            @test lk_bare["generalized"] == "rib (UBERON)"
+
+            lk_alias = LMW.lookup_anatomy("Right Rib $(n)")
+            @test lk_alias !== nothing
+            @test lk_alias["detailed"] == expected_det
+            @test lk_alias["side"] == "Right"
+        end
+
+        @test LMW.map_ts_to_anatomy("rib_left_5") == ("Rib 5", "Left")
+        @test LMW.map_ts_to_anatomy("nvseg_right_rib_12") == ("Rib 12", "Right")
+        @test LMW.map_ts_to_anatomy("nvseg_left_rib_10") == ("Rib 10", "Left")
+
+        # Pat23 HDF5 read-only verification if present on disk
+        pat23_h5 = "data/cases/Prostata_bimodal/Pat23/preprocessed_volumes.h5"
+        if isfile(pat23_h5)
+            h5 = h5open(pat23_h5, "r")
+            try
+                if haskey(h5, "_meta_/max_anatomy_labels.json")
+                    raw = JSON.parse(String(read(h5["_meta_/max_anatomy_labels.json"])))
+                    rib_vals = [string(v) for v in values(raw) if occursin("rib", lowercase(string(v)))]
+                    @test !isempty(rib_vals)
+                    for rname in rib_vals
+                        lk = LMW.lookup_anatomy(rname)
+                        @test lk !== nothing
+                        @test occursin(r"^rib \d+ \(UBERON\)$", get(lk, "detailed", ""))
+                    end
+                end
+            finally
+                close(h5)
             end
         end
     end
