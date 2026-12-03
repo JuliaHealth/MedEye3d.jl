@@ -53,6 +53,7 @@ function _reset_all_modifier_refs!()
     is_shift_down_ref[] = false
     is_ctrl_down_ref[] = false
     is_left_ctrl_down_ref[] = false
+    is_right_ctrl_down_ref[] = false
     is_alt_down_ref[] = false
     is_left_alt_down_ref[] = false
     is_tab_down_ref[] = false
@@ -172,6 +173,8 @@ function registerKeyboardFunctions(window::GLFW.Window, mainChannel::Base.Channe
             is_ctrl_down_ref[] = (action != GLFW.RELEASE)
             if key == GLFW.KEY_LEFT_CONTROL
                 is_left_ctrl_down_ref[] = (action != GLFW.RELEASE)
+            elseif key == GLFW.KEY_RIGHT_CONTROL
+                is_right_ctrl_down_ref[] = (action != GLFW.RELEASE)
             end
         elseif key == GLFW.KEY_LEFT_ALT || key == GLFW.KEY_RIGHT_ALT
             is_alt_down_ref[] = (action != GLFW.RELEASE)
@@ -199,6 +202,7 @@ function registerKeyboardFunctions(window::GLFW.Window, mainChannel::Base.Channe
             is_ctrl_down_ref[] = (Int32(mods) & Int32(0x0002)) != 0
             if !is_ctrl_down_ref[]
                 is_left_ctrl_down_ref[] = false
+                is_right_ctrl_down_ref[] = false
             end
             is_alt_down_ref[] = (Int32(mods) & Int32(0x0004)) != 0
             if !is_alt_down_ref[]
@@ -299,6 +303,8 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
             is_ctrl_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
             if keyInputInfo.scancode == Int32(GLFW.KEY_LEFT_CONTROL)
                 is_left_ctrl_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
+            elseif keyInputInfo.scancode == Int32(GLFW.KEY_RIGHT_CONTROL)
+                is_right_ctrl_down_ref[] = (keyInputInfo.action != GLFW.RELEASE)
             end
             scCode = "ctrl"
 

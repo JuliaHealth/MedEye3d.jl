@@ -756,6 +756,7 @@ on_next!(stateObjects::Vector{StateDataFields}, data::MouseStruct) = begin
     reactToMouseDrag(data, stateObjects)
 end
 on_next!(stateObjects::Vector{StateDataFields}, data::DoubleClickEvent) = reactToDoubleClick(data, stateObjects)
+on_next!(stateObjects::Vector{StateDataFields}, data::MakieEvents.RightCtrlSelectLesionEvent) = reactToRightCtrlSelectLesion(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::KeyInputFields) = reactToKeyInput(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::DisplayedVoxels) = retrieveVoxelArray(data, stateObjects)
 on_next!(stateObjects::Vector{StateDataFields}, data::CustomDisplayedVoxels) = depositVoxelArray(data, stateObjects)

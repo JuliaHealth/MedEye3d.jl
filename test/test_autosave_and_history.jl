@@ -164,6 +164,28 @@ using MedEye3d.LesionMetadataWindow
         @test alt_hyp_menu2.selection[] == "Brown Adipose Tissue Uptake"
         @test base_anat_menu2.selection[] == "Trigeminal Ganglion"
     end
+
+    @testset "Default Alternative Hypothesis is Inflammation" begin
+        for s in (LesionMetadataWindow.load_schema(), LesionMetadataWindow._builtin_schema())
+            q = only(filter(x -> x.short == "Alternative Hypothesis (False Positive)", s))
+            @test q.default_answer == "Inflammation"
+            @test "Inflammation" in q.options
+        end
+
+        tmp_def_json = tempname() * ".json"
+        write(tmp_def_json, JSON.json(Dict("1" => Dict("LesionType" => "Lymph Node Meta"))))
+        try
+            active_les_d = Observable("1: Node")
+            les_ids_d = Observable(["1: Node"])
+            LesionMetadataWindow.create_metadata_window(active_les_d, les_ids_d, nothing; save_path = tmp_def_json)
+            sleep(0.5)
+            fw_d = LesionMetadataWindow._lmw_observables
+            alt_menu_d = fw_d[:field_widgets]["Alternative Hypothesis (False Positive)"]
+            @test string(alt_menu_d.selection[]) == "Inflammation"
+        finally
+            rm(tmp_def_json, force=true)
+        end
+    end
     
     # Cleanup temp files
     rm(tmp_json, force=true)

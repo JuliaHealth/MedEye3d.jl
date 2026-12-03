@@ -618,6 +618,7 @@
   {
     "full": "Inferred alternative diagnosis or benign mimic based on morphological and clinical criteria.",
     "allowed_answer": [
+      "Inflammation",
       "None / Malignant Suspected",
       "Technical Artifact",
       "Physiological uptake",
@@ -709,7 +710,7 @@
       "Final Assessment"
     ],
     "meta_or_prostate": "both",
-    "default_answer": "None / Malignant Suspected"
+    "default_answer": "Inflammation"
   },
   {
     "full": "Degree of diagnostic certainty: 0 = sure alternative hypothesis / benign mimic, 10 = sure prostate cancer",

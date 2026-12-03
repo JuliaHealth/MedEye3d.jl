@@ -358,6 +358,16 @@ struct ZoomToFitEvent
     ZoomToFitEvent(window_id::Int=0) = new(window_id)
 end
 
-export SetLNValidationModeEvent, ZoomToFitEvent, HeatGDTSliderScrollEvent
+struct RightCtrlSelectLesionEvent
+    x::Int
+    y::Int
+    actualWindowWidth::Int
+    actualWindowHeight::Int
+    window_id::Int
+    RightCtrlSelectLesionEvent(x::Real, y::Real, w::Real, h::Real, win_id::Int=1) =
+        new(round(Int, x), round(Int, y), round(Int, w), round(Int, h), win_id)
+end
+
+export SetLNValidationModeEvent, ZoomToFitEvent, HeatGDTSliderScrollEvent, RightCtrlSelectLesionEvent
 
 end # module MakieEvents

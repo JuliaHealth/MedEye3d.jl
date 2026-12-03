@@ -50,5 +50,21 @@
         "LesionType": "Bone Meta",
         "ObservationState": "ACCEPTED",
         "Certainty": "2"
+    },
+    "Osteoartrises": {
+        "LesionType": "Bone Meta",
+        "ObservationState": "UNREVIEWED",
+        "Border and Margin": "Reactive Sclerotic Rim (Sharp Outer, Fuzzy Inner)",
+        "Certainty": "1",
+        "Anatomic Location": "Axial Skeleton (Spine, Pelvis, Ribs, Skull, Sternum, Clavicles)",
+        "BaseAnatomy": "rib 1 (UBERON)",
+        "SUV Quantitative Metrics & References": "SUVpeak < Blood Pool SUVmean (PSMA Cold)",
+        "Periosteal Reaction (Surrounding Changes Part B)": "None",
+        "Anatomical Sublocation": "Medullary Cavity (Intramedullary/Marrow)",
+        "Alternative Hypothesis (False Positive)": "Degenerative Osteoarthritis",
+        "Macroscopic Pattern": "Bilateral and Symmetric Distribution",
+        "BaseAnatomySide": "Right",
+        "Inner Texture / Density / Attenuation": "Sclerotic / Blastic / Ivory (>1000 HU)",
+        "Lesion Shape": "Round"
     }
 }

@@ -14,12 +14,13 @@ module ReactOnMouseClickAndDrag
 using Logging, Parameters, Setfield, GLFW, Dates, Parameters, Logging, Base.Threads
 using ..ForDisplayStructs, ..TextureManag, ..OpenGLDisplayUtils
 using ..DataStructs, ..StructsManag, ..ShadersAndVerticiesForLine, ..ReactToScroll, ..DisplayWords, ..StrokeRasterization, ..LesionEditsRecorder
-using ..MakieEvents: HeatGDTHoldEvent, HeatGDTStartEvent, HeatGDTTickEvent, HeatGDTStopEvent
+using ..MakieEvents: HeatGDTHoldEvent, HeatGDTStartEvent, HeatGDTTickEvent, HeatGDTStopEvent, RightCtrlSelectLesionEvent
 import Logging, Base.Threads
 export registerMouseClickFunctions
 export reactToMouseDrag
 export react_to_draw
 export reactToDoubleClick
+export reactToRightCtrlSelectLesion
 export DoubleClickEvent
 
 """
@@ -68,6 +69,7 @@ const is_left_button_down = Ref{Bool}(false)
 const _last_left_press_time = Ref{Float64}(0.0)
 const _last_left_press_coords = Ref{Tuple{Float64, Float64}}((0.0, 0.0))
 const _left_was_pressed = Ref{Bool}(false)
+const _suppress_next_left_release = Ref{Bool}(false)
 
 function registerMouseClickFunctions(window::GLFW.Window, calcD::CalcDimsStruct, mainChannel::Base.Channel{Any}, window_id::Int=1)
     xmin = Int32(calcD.windowWidthCorr)
@@ -142,6 +144,7 @@ function registerMouseClickFunctions(window::GLFW.Window, calcD::CalcDimsStruct,
                 if !ctrl_mod
                     rk.is_ctrl_down_ref[] = false
                     is_left_ctrl_down_ref[] = false
+                    is_right_ctrl_down_ref[] = false
                 end
                 if (Int32(mods) & Int32(0x0004)) == 0
                     rk.is_alt_down_ref[] = false
@@ -152,6 +155,33 @@ function registerMouseClickFunctions(window::GLFW.Window, calcD::CalcDimsStruct,
                 end
             end
         catch; end
+
+        # Right-Ctrl + Left-Click shortcut: jump directly to clicked lesion & its metadata
+        if button == GLFW.MOUSE_BUTTON_1
+            right_ctrl_down = (try GLFW.GetKey(window, GLFW.KEY_RIGHT_CONTROL) == GLFW.PRESS catch; false end) || is_right_ctrl_down_ref[]
+            if action == GLFW.PRESS && right_ctrl_down
+                _suppress_next_left_release[] = true
+                cx, cy = if !isempty(mouseStructInstance.lastCoordinates)
+                    Float64(mouseStructInstance.lastCoordinates[1][1]), Float64(mouseStructInstance.lastCoordinates[1][2])
+                else
+                    0.0, 0.0
+                end
+                try
+                    gx, gy = GLFW.GetCursorPos(window)
+                    cx, cy = Float64(gx), Float64(gy)
+                catch; end
+                put!(mainChannel, RightCtrlSelectLesionEvent(
+                    cx, cy,
+                    mouseStructInstance.actualWindowWidth,
+                    mouseStructInstance.actualWindowHeight,
+                    window_id
+                ))
+                return
+            elseif action == GLFW.RELEASE && _suppress_next_left_release[]
+                _suppress_next_left_release[] = false
+                return
+            end
+        end
         
         # Only update the flag for the button that actually changed
         if button == GLFW.MOUSE_BUTTON_1
@@ -1469,28 +1499,24 @@ end
 # ── End Measurement Helper Functions ──────────────────────────────────────────
 
 """
-    _handle_lesion_click(coord, clickedPanel, mousestr, mainStates, MEH)
+    _pick_lesion_at_screen_coord(coord_x, coord_y, clickedPanel, actualW, actualH, mainStates, MEH) -> Int
 
-Handles clicking on a lesion directly on the viewer screen:
-- Left / current panel: Selects the clicked lesion as the active single lesion.
-- Right / compare panel (in compare mode): Toggles lesion correspondence between the
-  active lesion of the earlier time point and the clicked lesion of the comparison time point.
+Resolve the lesion (or LN anatomy ID in LN mode) under screen coordinates `(coord_x, coord_y)`
+on `clickedPanel`, using a small 3px neighborhood search. Returns `0` if none found.
 """
-function _handle_lesion_click(coord, clickedPanel::Int, mousestr::MouseStruct, mainStates::Vector{StateDataFields}, MEH)
+function _pick_lesion_at_screen_coord(coord_x::Real, coord_y::Real, clickedPanel::Int, actualW::Real, actualH::Real, mainStates::Vector{StateDataFields}, MEH)::Int
     if clickedPanel < 1 || clickedPanel > length(mainStates)
-        return
+        return 0
     end
     panelState = mainStates[clickedPanel]
     calcDim = panelState.calcDimsStruct
-    actualW = mousestr.actualWindowWidth > 0 ? Float64(mousestr.actualWindowWidth) : Float64(calcDim.windowWidth)
-    actualH = mousestr.actualWindowHeight > 0 ? Float64(mousestr.actualWindowHeight) : Float64(calcDim.windowHeight)
-    
-    texX, texY = StructsManag.getTextureCoordinatesFromScreen(coord[1], coord[2], calcDim, actualW, actualH)
+    w_eff = actualW > 0 ? Float64(actualW) : Float64(calcDim.windowWidth)
+    h_eff = actualH > 0 ? Float64(actualH) : Float64(calcDim.windowHeight)
+
+    texX, texY = StructsManag.getTextureCoordinatesFromScreen(coord_x, coord_y, calcDim, w_eff, h_eff)
     ix, iy = round(Int, texX), round(Int, texY)
     slice = panelState.currentDisplayedSlice
-    
-    # Locate segmentation mask array
-    MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+
     is_ln_mode = isdefined(MEH, :lymph_node_validation_mode) && MEH.lymph_node_validation_mode[]
     seg_vol = nothing
     if is_ln_mode
@@ -1517,20 +1543,18 @@ function _handle_lesion_click(coord, clickedPanel::Int, mousestr::MouseStruct, m
         end
     end
     if seg_vol === nothing
-        return
+        return 0
     end
-    
+
     dim = panelState.onScrollData.dimensionToScroll
     ln_valid_ids = is_ln_mode ? MEH.get_lymph_node_label_ids(MEH.current_tp_index[]) : nothing
-    
-    # Neighborhood search: check center pixel and radial kernel (up to 3 px)
+
     offsets = Tuple{Int,Int}[(0,0), (-1,0), (1,0), (0,-1), (0,1),
                             (-1,-1), (1,-1), (-1,1), (1,1),
                             (-2,0), (2,0), (0,-2), (0,2),
                             (-2,-1), (-2,1), (2,-1), (2,1), (-1,-2), (1,-2), (-1,2), (1,2),
                             (-3,0), (3,0), (0,-3), (0,3)]
-    
-    clicked_lid = 0
+
     for (dx, dy) in offsets
         px = ix + dx
         py = iy + dy
@@ -1544,12 +1568,106 @@ function _handle_lesion_click(coord, clickedPanel::Int, mousestr::MouseStruct, m
         if checkbounds(Bool, seg_vol, idx3d)
             val = round(Int, seg_vol[idx3d])
             if val > 0 && (!is_ln_mode || val in ln_valid_ids)
-                clicked_lid = val
-                break
+                return val
             end
         end
     end
-    
+    return 0
+end
+
+function _sync_lmw_to_lesion!(clicked_lid::Int, MEH; focus_window::Bool=false)
+    try
+        LMW = MEH._get_lmw()
+        if LMW !== nothing
+            obs_dict = getfield(LMW, :_lmw_observables)
+            if haskey(obs_dict, :obs_select_lesion_id)
+                obs_dict[:obs_select_lesion_id][] = clicked_lid
+            end
+            if haskey(obs_dict, :build_match_display)
+                obs_dict[:build_match_display]()
+            elseif isdefined(LMW, :_build_match_display!)
+                LMW._build_match_display!()
+            end
+            if focus_window && isdefined(LMW, :focus_metadata_window!)
+                LMW.focus_metadata_window!()
+            end
+        end
+    catch e
+        @debug "[CLICK-MAP] LMW sync warning: $e"
+    end
+end
+
+"""
+    reactToRightCtrlSelectLesion(event::RightCtrlSelectLesionEvent, mainStates::Vector{StateDataFields}) -> Bool
+
+Select the lesion under the cursor on Right-Ctrl + Left-Click (in any viewer mode without
+painting/erasing/triggering Heat-GDT) and jump to + focus its entry in the Makie metadata GUI.
+"""
+function reactToRightCtrlSelectLesion(event::RightCtrlSelectLesionEvent, mainStates::Vector{StateDataFields})::Bool
+    isempty(mainStates) && return false
+    MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+
+    win_idx = clamp(event.window_id, 1, 2)
+    zoomState = quadZoomStates[win_idx]
+    viewportW = Float64(mainStates[1].calcDimsStruct.windowWidth)
+    viewportH = Float64(mainStates[1].calcDimsStruct.windowHeight)
+    actualW = event.actualWindowWidth > 0 ? Float64(event.actualWindowWidth) : viewportW
+    actualH = event.actualWindowHeight > 0 ? Float64(event.actualWindowHeight) : viewportH
+
+    clickedPanel = if zoomState.isZoomed
+        zoomState.zoomedPanel
+    else
+        _detect_clicked_panel(event.x, event.y, actualW, actualH, event.window_id, mainStates)
+    end
+    (clickedPanel < 1 || clickedPanel > length(mainStates)) && return false
+    mainStates[1].switchIndex = clickedPanel
+
+    clicked_lid = _pick_lesion_at_screen_coord(event.x, event.y, clickedPanel, actualW, actualH, mainStates, MEH)
+    clicked_lid <= 0 && return false
+
+    panelState = mainStates[clickedPanel]
+    is_mri_main_quad = isdefined(MEH, :mri_main_multimodal_mode) && MEH.mri_main_multimodal_mode[] && (clickedPanel in (1, 2, 3, 4))
+    panel_tp = if panelState.onScrollData.currentTpIndex >= 0
+        panelState.onScrollData.currentTpIndex
+    elseif MEH.compare_mode[] && clickedPanel >= 5 && MEH.compare_right_tp[] >= 0
+        MEH.compare_right_tp[]
+    else
+        MEH.current_tp_index[]
+    end
+    if !is_mri_main_quad && panel_tp >= 0 && panel_tp != MEH.current_tp_index[]
+        try
+            MEH.reactToSetTimePoint(MEH.SetTimePointEvent(panel_tp), mainStates)
+        catch e
+            @debug "[RCTRL-CLICK] Timepoint switch warning: $e"
+        end
+    end
+
+    println("[RCTRL-CLICK] Panel $clickedPanel (win=$(event.window_id)): selecting Lesion $clicked_lid & jumping to metadata GUI")
+    MEH.current_active_lesion_id[] = clicked_lid
+    MEH.reactToSyncLesion(MEH.SyncLesionEvent(clicked_lid, false), mainStates)
+    _sync_lmw_to_lesion!(clicked_lid, MEH; focus_window=true)
+    return true
+end
+
+"""
+    _handle_lesion_click(coord, clickedPanel, mousestr, mainStates, MEH)
+
+Handles clicking on a lesion directly on the viewer screen:
+- Left / current panel: Selects the clicked lesion as the active single lesion.
+- Right / compare panel (in compare mode): Toggles lesion correspondence between the
+  active lesion of the earlier time point and the clicked lesion of the comparison time point.
+"""
+function _handle_lesion_click(coord, clickedPanel::Int, mousestr::MouseStruct, mainStates::Vector{StateDataFields}, MEH)
+    if clickedPanel < 1 || clickedPanel > length(mainStates)
+        return
+    end
+    panelState = mainStates[clickedPanel]
+    MEH = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+    clicked_lid = _pick_lesion_at_screen_coord(
+        coord[1], coord[2], clickedPanel,
+        mousestr.actualWindowWidth, mousestr.actualWindowHeight,
+        mainStates, MEH
+    )
     if clicked_lid <= 0
         return
     end
@@ -1574,22 +1692,7 @@ function _handle_lesion_click(coord, clickedPanel::Int, mousestr::MouseStruct, m
         println("[CLICK-MAP] Clicked panel $clickedPanel: selecting Lesion $clicked_lid as active")
         MEH.current_active_lesion_id[] = clicked_lid
         MEH.reactToSyncLesion(MEH.SyncLesionEvent(clicked_lid, false), mainStates)
-        try
-            LMW = MEH._get_lmw()
-            if LMW !== nothing
-                obs_dict = getfield(LMW, :_lmw_observables)
-                if haskey(obs_dict, :obs_select_lesion_id)
-                    obs_dict[:obs_select_lesion_id][] = clicked_lid
-                end
-                if haskey(obs_dict, :build_match_display)
-                    obs_dict[:build_match_display]()
-                elseif isdefined(LMW, :_build_match_display!)
-                    LMW._build_match_display!()
-                end
-            end
-        catch e
-            @debug "[CLICK-MAP] LMW sync warning: $e"
-        end
+        _sync_lmw_to_lesion!(clicked_lid, MEH; focus_window=false)
     end
 end
 

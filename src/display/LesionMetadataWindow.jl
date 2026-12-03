@@ -76,7 +76,7 @@ struct LoadDBMessage <: DBMessage
     LoadDBMessage(path_json::String, reply_channel::Channel{Dict}, path_hdf5::String=DEFAULT_HDF5_PATH) = new(path_json, reply_channel, path_hdf5)
 end
 
-export create_metadata_window, load_annotations, save_annotations, load_annotations_hdf5, save_annotations_hdf5, persist_to_active_dataset_h5!, get_lesion_state, display_metadata_window, parse_lesion_id
+export create_metadata_window, load_annotations, save_annotations, load_annotations_hdf5, save_annotations_hdf5, persist_to_active_dataset_h5!, get_lesion_state, display_metadata_window, parse_lesion_id, focus_metadata_window!
 
 const _HDF5_MAGIC = UInt8[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
 
@@ -1527,8 +1527,8 @@ function _builtin_schema()::Vector{QuestionDef}
             String[],
             String["Final Assessment"], "both", "Pending..."),
         QuestionDef("Alternative Hypothesis (False Positive)", "Inferred alternative diagnosis or benign mimic based on morphological and clinical criteria.",
-            String["None / Malignant Suspected", "Technical Artifact", "Physiological uptake", "Small blood vessel / tubular structure", "Bone Scar / Hardware Graft", "Bone Island / Enostosis", "Osteopoikilosis / Dysplasia", "Bone Infarction / Osteonecrosis", "Trauma / Stress Fracture", "Benign Osteoporotic Collapse", "Fibrous Dysplasia", "Liposclerosing Myxofibrous Tumor (LSMFT)", "Degenerative Osteoarthritis", "Enchondroma", "Paget's Disease", "Osseous Hemangioma", "Osteoma", "Severe Osteoporosis (RID39300)", "Multiple Myeloma", "Chronic Osteomyelitis", "Brodie Abscess", "Giant Cell Tumor (GCT)", "Telangiectatic Osteosarcoma", "Osteosarcoma", "Desmoplastic Fibroma", "Blowout Metastasis (RCC / Thyroid)", "Low-Grade Central Osteosarcoma", "Trigeminal Ganglion", "Stellate Ganglion", "Coeliac Ganglion", "Hypogastric Ganglion", "Sacral Ganglion", "Sympathetic Ganglion", "Testicular Distant Nodal Route", "Sarcoidosis", "Lung Fibrosis", "Reactive Lymph Node", "Suspicious Lymph Node", "Benign Adrenal Adenoma", "Adrenal Metastasis / Malignancy", "Pancreatic Neuroendocrine Tumor (PanNET)", "Pancreatic Ductal Adenocarcinoma (PDAC)", "Accessory Spleen / Splenosis", "Schwannoma / Nerve Sheath Tumor", "Vestibular Schwannoma", "Glomus Tumor (Paraganglioma)", "Meningioma", "Liver Hemangioma", "Liver Hematoma", "CZ Mickey Mouse Base", "Symmetric BPH", "Prostatitis", "Extraprostatic extension (T3b/T4)", "PZ Prostate Cancer", "TZ Prostate Cancer", "PSMA-Cold Malignancy Suspected", "Aneurysmal Bone Cyst (ABC)", "Simple Bone Cyst (SBC)", "Radiation-Induced Sarcoma", "Brown Tumor (Hyperparathyroidism)", "Modic Type 1 Endplate Changes", "Diffuse Bone Marrow Activation (Anemia)", "Inflammatory Spondylitis (AS)", "Osteoid Osteoma", "Desmoid Tumor (Aggressive Fibromatosis)", "Nodular Fasciitis", "Lipoma / Angiolipoma / Hibernoma", "Intramuscular Myxoma", "Gynecomastia / PASH", "Elastofibroma Dorsi", "Thyroid / Parathyroid Adenoma", "Thymoma / Thymic Hyperplasia", "Cerebral Infarction (Stroke)", "Synchronous Colorectal Cancer", "Primary Lung Cancer", "Malignant Melanoma Metastasis", "Lymphoma (DLBCL / FL)", "Tuberculosis (TB)", "Diverticulitis", "Cholelithiasis (Gallbladder Stones)", "Dermatofibroma / Acrochordon", "Active Vascular Calcification", "Esophagitis / Swallowed Saliva", "Bronchogenic Cyst", "Pheochromocytoma"],
-            String["Final Assessment"], "both", "None / Malignant Suspected"),
+            String["Inflammation", "None / Malignant Suspected", "Technical Artifact", "Physiological uptake", "Small blood vessel / tubular structure", "Bone Scar / Hardware Graft", "Bone Island / Enostosis", "Osteopoikilosis / Dysplasia", "Bone Infarction / Osteonecrosis", "Trauma / Stress Fracture", "Benign Osteoporotic Collapse", "Fibrous Dysplasia", "Liposclerosing Myxofibrous Tumor (LSMFT)", "Degenerative Osteoarthritis", "Enchondroma", "Paget's Disease", "Osseous Hemangioma", "Osteoma", "Severe Osteoporosis (RID39300)", "Multiple Myeloma", "Chronic Osteomyelitis", "Brodie Abscess", "Giant Cell Tumor (GCT)", "Telangiectatic Osteosarcoma", "Osteosarcoma", "Desmoplastic Fibroma", "Blowout Metastasis (RCC / Thyroid)", "Low-Grade Central Osteosarcoma", "Trigeminal Ganglion", "Stellate Ganglion", "Coeliac Ganglion", "Hypogastric Ganglion", "Sacral Ganglion", "Sympathetic Ganglion", "Testicular Distant Nodal Route", "Sarcoidosis", "Lung Fibrosis", "Reactive Lymph Node", "Suspicious Lymph Node", "Benign Adrenal Adenoma", "Adrenal Metastasis / Malignancy", "Pancreatic Neuroendocrine Tumor (PanNET)", "Pancreatic Ductal Adenocarcinoma (PDAC)", "Accessory Spleen / Splenosis", "Schwannoma / Nerve Sheath Tumor", "Vestibular Schwannoma", "Glomus Tumor (Paraganglioma)", "Meningioma", "Liver Hemangioma", "Liver Hematoma", "CZ Mickey Mouse Base", "Symmetric BPH", "Prostatitis", "Extraprostatic extension (T3b/T4)", "PZ Prostate Cancer", "TZ Prostate Cancer", "PSMA-Cold Malignancy Suspected", "Aneurysmal Bone Cyst (ABC)", "Simple Bone Cyst (SBC)", "Radiation-Induced Sarcoma", "Brown Tumor (Hyperparathyroidism)", "Modic Type 1 Endplate Changes", "Diffuse Bone Marrow Activation (Anemia)", "Inflammatory Spondylitis (AS)", "Osteoid Osteoma", "Desmoid Tumor (Aggressive Fibromatosis)", "Nodular Fasciitis", "Lipoma / Angiolipoma / Hibernoma", "Intramuscular Myxoma", "Gynecomastia / PASH", "Elastofibroma Dorsi", "Thyroid / Parathyroid Adenoma", "Thymoma / Thymic Hyperplasia", "Cerebral Infarction (Stroke)", "Synchronous Colorectal Cancer", "Primary Lung Cancer", "Malignant Melanoma Metastasis", "Lymphoma (DLBCL / FL)", "Tuberculosis (TB)", "Diverticulitis", "Cholelithiasis (Gallbladder Stones)", "Dermatofibroma / Acrochordon", "Active Vascular Calcification", "Esophagitis / Swallowed Saliva", "Bronchogenic Cyst", "Pheochromocytoma"],
+            String["Final Assessment"], "both", "Inflammation"),
         QuestionDef("Certainty", "Degree of diagnostic certainty: 0 = sure alternative hypothesis / benign mimic, 10 = sure prostate cancer",
             String["slider", "0", "10"],
             String["Final Assessment"], "both", "10"),
@@ -9629,6 +9629,9 @@ function create_metadata_window(
                 if q.short == "Radioligand Type"
                     ga_idx = findfirst(==("68Ga-PSMA-11"), all_opts)
                     def_idx = ga_idx !== nothing ? ga_idx : 2
+                elseif !isempty(q.default_answer)
+                    d_idx = findfirst(==(q.default_answer), all_opts)
+                    def_idx = d_idx !== nothing ? d_idx : 1
                 end
                 m = searchable_menu(g, q_r, 2:3, options = opts_obs, default = def_idx, fontsize = 10)
                 btn_add_opt = Button(g[q_r, 4], label = "+", buttoncolor = BG_PNL, labelcolor = TXT, fontsize = 10)
@@ -14345,8 +14348,36 @@ function create_metadata_window(
     obs_select_lesion_id = Observable{Int}(0)
     on(obs_select_lesion_id) do target_lid
         target_lid <= 0 && return
-        opts = lesion_ids[]
+        opts = copy(lesion_ids[])
         idx = findfirst(opt -> parse_lesion_id(opt) == target_lid, opts)
+        if idx === nothing
+            tp_cur = try _MEH.current_tp_index[] catch; 0 end
+            disp_nm = ""
+            try
+                if isdefined(_MEH, :tp_segment_names) && haskey(_MEH.tp_segment_names, tp_cur)
+                    disp_nm = get(_MEH.tp_segment_names[tp_cur], target_lid, "")
+                end
+                if isempty(disp_nm) && isdefined(_MEH, :global_organ_mapping)
+                    disp_nm = get(_MEH.global_organ_mapping[], target_lid, "")
+                end
+            catch; end
+            if isempty(disp_nm) || disp_nm == "Unknown"
+                disp_nm = "Lesion $target_lid"
+            end
+            disp_nm = replace(disp_nm, Regex("^$(target_lid):\\s*") => "")
+            new_opt = "$target_lid: $disp_nm"
+            filter!(o -> o != "(none)", opts)
+            push!(opts, new_opt)
+            sort!(opts; by = o -> something(parse_lesion_id(o), typemax(Int)))
+            is_syncing_selection[] = true
+            try
+                lesion_ids[] = opts
+                les_menu.options[] = opts
+            finally
+                is_syncing_selection[] = false
+            end
+            idx = findfirst(==(new_opt), opts)
+        end
         if idx !== nothing
             is_syncing_selection[] = true
             try
@@ -14734,8 +14765,32 @@ function display_metadata_window(fig::Figure)
     lock(GLOBAL_OPENGL_LOCK) do
         display(screen, fig)
     end
+    _lmw_observables[:metadata_screen] = screen
 
     return screen
+end
+
+"""
+    focus_metadata_window!() -> Bool
+
+Restore and focus the GLMakie Lesion Metadata GUI window if open.
+"""
+function focus_metadata_window!()::Bool
+    scr = get(_lmw_observables, :metadata_screen, nothing)
+    scr === nothing && return false
+    try
+        if isdefined(scr, :glscreen) && scr.glscreen !== nothing && isopen(scr)
+            lock(GLOBAL_OPENGL_LOCK) do
+                GLMakie.GLFW.RestoreWindow(scr.glscreen)
+                GLMakie.GLFW.ShowWindow(scr.glscreen)
+                GLMakie.GLFW.FocusWindow(scr.glscreen)
+            end
+            return true
+        end
+    catch e
+        @debug "[LMW] focus_metadata_window! failed: $e"
+    end
+    return false
 end
 
 end # module LesionMetadataWindow

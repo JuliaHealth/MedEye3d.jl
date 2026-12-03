@@ -9,13 +9,16 @@
         "contamination",
         "inflammation",
         "Contamination",
-        "Misregistration"
+        "Misregistration",
+        "Brown Adipose Tissue Uptake",
+        "Schmorl's node"
     ],
     "Border and Margin": [
         "ill_Defined"
     ],
     "Inner Texture/HU": [
-        "Heterogenous"
+        "Heterogenous",
+        "air filled"
     ],
     "Radiotracer": [
         "18F-FDG-CustomH5"
@@ -27,7 +30,8 @@
     "Anatomic Location": [
         "Bone",
         "Seminal Vesicle",
-        "Urinary system"
+        "Urinary system",
+        "Thorax Lymph node"
     ],
     "Anatomical Sublocation": [
         "Axial Skeleton",
@@ -52,13 +56,16 @@
         "contamination",
         "inflammation",
         "Contamination",
-        "Misregistration"
+        "Misregistration",
+        "Brown Adipose Tissue Uptake",
+        "Schmorl's node"
     ],
     "Lesion Orientation": [
         "Anterior-Posterior (AP) Orientation of Long Axis",
         "anterior posterior orientation of long axis",
         "long axis hour 5",
-        "long axis hour 7"
+        "long axis hour 7",
+        "Along vertebral column"
     ],
     "Macroscopic Pattern": [
         "Typical spread pattern"
@@ -70,7 +77,8 @@
         "ill_Defined"
     ],
     "Inner Texture / Density / Attenuation": [
-        "Heterogenous"
+        "Heterogenous",
+        "air filled"
     ],
     "Lesion Shape": [
         "Elongated",
@@ -78,6 +86,7 @@
     ],
     "Orientation": [
         "long axis hour 5",
-        "long axis hour 7"
+        "long axis hour 7",
+        "Along vertebral column"
     ]
 }

@@ -326,7 +326,7 @@ for (s_idx, study) in enumerate(studies)
         end
         
         # ── Rules Engine ─────────────────────────────────────────────────────
-        alt_hypothesis = "None"
+        alt_hypothesis = "Inflammation"
         certainty = "3"
         artifact_reason = ""
         

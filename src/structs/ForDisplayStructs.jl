@@ -2,7 +2,7 @@ module ForDisplayStructs
 using Base: Int32, isvisible
 export MouseStruct, parameter_type, Mask, TextureSpec, forDisplayObjects, StateDataFields, KeyboardStruct, KeyInputFields, TextureUniforms, MaskTextureUniforms, ForWordsDispStruct, MainMedEye3d
 export DisplayedVoxels, CustomDisplayedVoxels, DisplayMode, SingleImage, MultiImage, QuadImage, GlShaderAndBufferFields
-export DoubleClickEvent, QuadZoomState, quadZoomStates, quadZoomState, is_shift_down_ref, is_tab_down_ref, is_left_ctrl_down_ref, is_left_alt_down_ref, is_grave_down_ref, is_s_down_ref, s_scroll_used_ref
+export DoubleClickEvent, QuadZoomState, quadZoomStates, quadZoomState, is_shift_down_ref, is_tab_down_ref, is_left_ctrl_down_ref, is_right_ctrl_down_ref, is_left_alt_down_ref, is_grave_down_ref, is_s_down_ref, s_scroll_used_ref
 using ColorTypes, Parameters, Observables, GLFW, Dictionaries, FreeTypeAbstraction, Observables
 using ..DataStructs, ..Measurements
 
@@ -311,6 +311,7 @@ const quadZoomState = quadZoomStates[1]
 const is_shift_down_ref = Ref(false)
 const is_tab_down_ref = Ref(false)
 const is_left_ctrl_down_ref = Ref(false)
+const is_right_ctrl_down_ref = Ref(false)
 const is_left_alt_down_ref = Ref(false)
 const is_grave_down_ref = Ref(false)
 const is_s_down_ref = Ref(false)
