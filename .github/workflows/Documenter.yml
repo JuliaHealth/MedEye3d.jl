@@ -42,8 +42,10 @@ jobs:
       - name: Build and deploy docs
         run: julia --project=docs docs/make.jl
         env:
+          # Documenter pushes to gh-pages over HTTPS with this token. Passing a
+          # DOCUMENTER_KEY makes it push over SSH instead, which needs a matching
+          # deploy key on the repository; the repository has none.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
           JULIA_DEBUG: "Documenter"
 
       - name: Save Julia depot cache on cancel or failure
