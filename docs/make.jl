@@ -26,7 +26,7 @@ makedocs(;
 
 # This is the critical part that creates the version structure
 DocumenterVitepress.deploydocs(;
-    repo = "github.com/JuliaHealth/MedImages.jl", 
+    repo = "github.com/JuliaHealth/MedEye3d.jl", 
     devbranch = "master",
     push_preview = true,
 )

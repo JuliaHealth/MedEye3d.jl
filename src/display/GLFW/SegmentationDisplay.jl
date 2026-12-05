@@ -599,6 +599,15 @@ function getDefaultTexture(
 end
 
 """
+Returns a copy of the image with the second voxel dimension reversed, such that the image is not
+displayed upside down, and with the voxels converted to Float32 (the only type the textures support).
+MedImage is an immutable struct in MedImages 2.0.1, so the image is rebuilt and not modified in place.
+"""
+function toDisplayOrientation(medImage::MedImages.MedImage)::MedImages.MedImage
+    return setproperties(medImage, (voxel_data=Float32.(reverse(medImage.voxel_data, dims=2)),))
+end
+
+"""
 Loading Nifti volumes or Dicom Series with MedImages.jl package.
 Single Image or Multi-Image display supported.
 """
@@ -649,34 +658,12 @@ function loadRegisteredImages(
     end
 
     # THIRD: Apply orientation corrections and type conversions
+    # MedImage is immutable (MedImages 2.0.1), so every image is rebuilt by toDisplayOrientation
     if typeof(medImageDataInstances) == Vector{MedImages.MedImage}
-        for medImageDataInstance in medImageDataInstances
-            #permuting the voxelData to some default orientation, such that the image is not inverted or sideways
-            #medImageDataInstance.voxel_data = permutedims(medImageDataInstance.voxel_data, (3, 2, 1)) #previously in the test script the default was (3, 2, 1)
-            sizeInfo = size(medImageDataInstance.voxel_data)
-            for outerNum in 1:sizeInfo[1]
-                for innerNum in 1:sizeInfo[3]
-                    medImageDataInstance.voxel_data[outerNum, :, innerNum] = reverse(medImageDataInstance.voxel_data[outerNum, :, innerNum])
-                end
-            end
-            #Float conversion happens here for voxelData, currently only Floats are supported to keep it simple
-            medImageDataInstance.voxel_data = Float32.(medImageDataInstance.voxel_data)
-        end
+        medImageDataInstances = MedImages.MedImage[toDisplayOrientation(medImageDataInstance) for medImageDataInstance in medImageDataInstances]
 
     elseif typeof(medImageDataInstances) == Vector{Vector{MedImages.MedImage}}
-        for medImageInnerVector in medImageDataInstances
-            for medImageDataInstance in medImageInnerVector
-                #medImageDataInstance.voxel_data = permutedims(medImageDataInstance.voxel_data, (3, 2, 1)) #previously in the test script the default was (3, 2, 1)
-                sizeInfo = size(medImageDataInstance.voxel_data)
-                for outerNum in 1:sizeInfo[1]
-                    for innerNum in 1:sizeInfo[3]
-                        medImageDataInstance.voxel_data[outerNum, :, innerNum] = reverse(medImageDataInstance.voxel_data[outerNum, :, innerNum])
-                    end
-                end
-                #Float conversion happens here for voxelData, currently only Floats are supported to keep it simple
-                medImageDataInstance.voxel_data = Float32.(medImageDataInstance.voxel_data)
-            end
-        end
+        medImageDataInstances = Vector{MedImages.MedImage}[MedImages.MedImage[toDisplayOrientation(medImageDataInstance) for medImageDataInstance in medImageInnerVector] for medImageInnerVector in medImageDataInstances]
     end
 
     return medImageDataInstances #returns the vector of MedImages or a Vector of Vector of MedImages

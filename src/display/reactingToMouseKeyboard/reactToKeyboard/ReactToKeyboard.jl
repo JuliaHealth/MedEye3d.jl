@@ -178,7 +178,7 @@ function reactToKeyInput(keyInputInfo::KeyInputFields, mainStates::Vector{StateD
         mainState.fieldKeyboardStruct.isZPressed = (act == 1) && scCode == "z"
         mainState.fieldKeyboardStruct.isFPressed = (act == 1) && scCode == "f"
         mainState.fieldKeyboardStruct.isSPressed = (act == 1) && scCode == "s"
-        mainState.fieldKeyboardStruct.isPlusPressed = scCode == (act == 1) && scCode == "+"
+        mainState.fieldKeyboardStruct.isPlusPressed = (act == 1) && scCode == "+"
         mainState.fieldKeyboardStruct.isMinusPressed = (act == 1) && scCode == "-"
 
         push!(mainState.fieldKeyboardStruct.lastKeysPressed, scCode)

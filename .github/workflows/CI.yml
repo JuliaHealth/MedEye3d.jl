@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Julia ${{ matrix.julia-version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        julia-version:
+          - '1.11'
+        os:
+          - ubuntu-latest
+          - macos-latest
+    env:
+      # PyCall uses the interpreter of the setup-python step
+      PYTHON: python
+      # The viewer needs exactly one interactive thread
+      JULIA_NUM_THREADS: '4,1'
+      # auto: the display tier runs when a window with an OpenGL context can be
+      # opened, and logs "Display tier SKIPPED" otherwise. The headless tier always runs.
+      MEDEYE3D_TEST_DISPLAY: auto
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Julia
+        uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia-version }}
+
+      - name: Setup Python for SimpleITK
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install SimpleITK numpy
+
+      # Xvfb is the X server, Mesa's llvmpipe renders OpenGL on the CPU
+      - name: Install Xvfb and Mesa (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libglfw3 mesa-utils
+
+      - name: Cache Julia packages
+        uses: julia-actions/cache@v2
+
+      # The General registry has MedImages 0.1.0 only; MedEye3d needs 2.x
+      - name: Use MedImages from its repository
+        run: julia --project -e 'using Pkg; Pkg.develop(url="https://github.com/JuliaHealth/MedImages.jl")'
+
+      - name: Build package
+        uses: julia-actions/julia-buildpkg@v1
+
+      # coverage is on by default in julia-runtest; it writes *.cov files next to the sources
+      - name: Run tests
+        uses: julia-actions/julia-runtest@v1
+        with:
+          prefix: ${{ runner.os == 'Linux' && 'xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24"' || '' }}
+
+      - name: Process coverage
+        uses: julia-actions/julia-processcoverage@v1
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
