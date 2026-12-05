@@ -28,7 +28,7 @@ function createFragmentShader(gslString::String)
   uniform usampler2D TextTexture1;
   void main() {
 
-  uint text1Texel = texture2D(TextTexture1, TexCoord0).r ;
+  uint text1Texel = texture(TextTexture1, TexCoord0).r ;
 
    if(text1Texel > 0){
     FragColor = vec4(0.0,0.0,0.0,1.0);  }
