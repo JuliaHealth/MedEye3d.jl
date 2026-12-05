@@ -1,0 +1,1 @@
+import{_ as e,o as t,c as a}from"./chunks/framework.DCvBck4F.js";const i=JSON.parse('{"title":"","description":"","frontmatter":{},"headers":[],"relativePath":"devs/playbook.md","filePath":"devs/playbook.md","lastUpdated":null}'),o={name:"devs/playbook.md"};function s(r,n,p,c,d,l){return t(),a("div")}const m=e(o,[["render",s]]);export{i as __pageData,m as default};
