@@ -105,13 +105,22 @@ function close_viewer(viewer::Viewer)
     return nothing
 end
 
+# After a buffer swap the frame is in the front buffer. Mesa's software renderers return
+# zeros for GL_FRONT under Xvfb (hosted run 47480139696: every frame read back black on
+# llvmpipe). Their swap copies the back buffer and leaves it intact, so the frame is read
+# from GL_BACK there. On a GPU the back buffer is undefined after a swap, so it stays GL_FRONT.
+function read_buffer()
+    renderer = lowercase(unsafe_string(glGetString(GL_RENDERER)))
+    return occursin(r"llvmpipe|softpipe|swrast", renderer) ? GL_BACK : GL_FRONT
+end
+
 "The frame on screen: a 4 x width x height array of RGBA bytes. Row 1 is the bottom of the window."
 function frame(viewer::Viewer)
     probe(viewer) do states
         size = GLFW.GetFramebufferSize(viewer.window)
         pixels = zeros(UInt8, 4, size.width, size.height)
         glFinish()
-        glReadBuffer(GL_FRONT)
+        glReadBuffer(read_buffer())
         glPixelStorei(GL_PACK_ALIGNMENT, 1)
         glReadPixels(0, 0, size.width, size.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
         pixels
