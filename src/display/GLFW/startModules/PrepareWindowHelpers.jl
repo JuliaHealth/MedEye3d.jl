@@ -164,11 +164,26 @@ function controllWindowInput(window)
 end #controllWindowInputDoc
 
 """
+macOS creates a legacy OpenGL 2.1 context (GLSL 1.20) unless the window asks for a
+forward-compatible core profile, and 4.1 is the newest version it offers.
+Other platforms keep the GLFW defaults.
+"""
+function setContextHints()
+    if Sys.isapple()
+        GLFW.WindowHint(GLFW.CONTEXT_VERSION_MAJOR, 4)
+        GLFW.WindowHint(GLFW.CONTEXT_VERSION_MINOR, 1)
+        GLFW.WindowHint(GLFW.OPENGL_PROFILE, GLFW.OPENGL_CORE_PROFILE)
+        GLFW.WindowHint(GLFW.OPENGL_FORWARD_COMPAT, true)
+    end
+end #setContextHints
+
+"""
 modified from ModernGL.jl github page  and GLFW page
 stores primary
     """
 function initializeWindow(windowWidth::Int, windowHeight::Int)
     GLFW.Init()
+    setContextHints()
 
     # Create a windowed mode window and its OpenGL context
     window = GLFW.CreateWindow(windowWidth, windowHeight, "Segmentation Visualization")
@@ -185,9 +200,20 @@ function initializeWindow(windowWidth::Int, windowHeight::Int)
     GLFW.MakeContextCurrent(window)
     GLFW.ShowWindow(window)
     GLFW.SetWindowSize(window, windowWidth, windowHeight) # Seems to be necessary to guarantee that window > 0
-    glViewport(0, 0, windowWidth, windowHeight)
-    glDisable(GL_LIGHTING)
-    glEnable(GL_TEXTURE_2D)
+    # The viewport is measured in pixels, the window in screen coordinates.
+    # They differ on HiDPI displays (a Retina framebuffer is twice the window size).
+    framebufferSize = GLFW.GetFramebufferSize(window)
+    glViewport(0, 0, framebufferSize.width, framebufferSize.height)
+    if Sys.isapple()
+        # moving the window between a Retina and a non-Retina display changes the
+        # framebuffer size while the window size stays the same
+        GLFW.SetFramebufferSizeCallback(window, (_, width, height) -> glViewport(0, 0, width, height))
+    end
+    if !Sys.isapple()
+        # fixed-function state, removed from the core profile that macOS runs
+        glDisable(GL_LIGHTING)
+        glEnable(GL_TEXTURE_2D)
+    end
     println(createcontextinfo())
     return window
 end #initializeWindow

@@ -134,3 +134,40 @@ save_image(voxel_data, metadata, "./custom_dicom_output", true)
 3. **Output DICOM** → Use ITKIOWrapper.jl to convert back to DICOM format
 
 Once your images are in LPS orientation, you can use them seamlessly with MedImages.jl for optimal performance and compatibility, and easily convert between NIfTI and DICOM formats as needed for your workflow.
+
+## Running on macOS
+
+MedEye3d runs on Apple Silicon Macs. It draws through the OpenGL 4.1 core profile, the newest OpenGL version macOS offers, and macOS runs that on top of Metal. The package requests this context itself, so there is no OpenGL driver or library to install.
+
+### Starting Julia
+
+Start Julia with exactly one interactive thread. The number before the comma is the count of ordinary threads and can be anything:
+
+```bash
+julia --threads 4,1
+```
+
+or
+
+```bash
+export JULIA_NUM_THREADS=4,1
+```
+
+Call `displayImage` from the REPL or from the top level of a script. macOS accepts window and OpenGL calls only on the main thread, and MedEye3d handles its events on the interactive thread pool. With one interactive thread that pool is the main thread. Two settings fail:
+
+- No interactive thread (`julia` or `julia --threads 4`): `displayImage` stops with the error `MedEye3D above version 0.5.6 requires setting of the interactive Thread`.
+- Two or more interactive threads (`julia --threads 4,2`): the viewer stops with `ThreadAssertionError: Code must run on thread 1 but ran on thread 2`.
+
+### Checking the OpenGL context
+
+When the window opens, MedEye3d prints the context it received. On an Apple Silicon Mac the line reads like this:
+
+```
+Dict{Symbol, Any}(:gl_version => v"4.1.0", :gl_renderer => "Apple M5 Pro", :glsl_version => v"4.10.0", :gl_vendor => "Apple")
+```
+
+`gl_version` 2.1 and `glsl_version` 1.20 mean the window got the legacy context, and shader compilation then fails with `'layout' : syntax error`. Update MedEye3d in that case.
+
+### Retina displays
+
+A Retina display has two framebuffer pixels per window point, so a 1000 x 800 window has a 2000 x 1600 framebuffer. MedEye3d sizes its viewport from the framebuffer and resizes it when you drag the window between a Retina display and an external monitor.
