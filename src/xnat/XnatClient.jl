@@ -25,6 +25,7 @@ export list_projects,
        is_remote_newer_than_local,
        download_file,
        upload_file,
+       ensure_subject,
        ensure_subject_resource,
        ensure_project_resource,
        download_preprocessed_hdf5,
@@ -153,17 +154,20 @@ function resolve_subject_label(creds::XnatCredentials, project_id::AbstractStrin
             return !isempty(lbl) ? lbl : id
         end
     end
-    # 2. Case-insensitive suffix or pattern match (e.g. "pat6" or "Pat6")
-    m_num = match(r"[pP]at_?(\d+)", s)
-    target_num = m_num !== nothing ? m_num.captures[1] : ""
-    if !isempty(target_num)
+    # 2. Case-insensitive shorthand match (ONLY when query itself is shorthand like "pat6" or "Pat23")
+    # Never alias a distinct suffixed label like "...__Pat23_fused" onto "...__Pat23".
+    m_num = match(r"^[pP]at_?(\d+)$", s)
+    if m_num !== nothing
+        target_num = m_num.captures[1]
+        re_end = Regex("[pP]at0*$(target_num)\$", "i")
+        re_word = Regex("[pP]at0*$(target_num)(?:[\\s_]|\$)", "i")
         for subj in subjects
-            lbl = get(subj, "label", "")
-            id = get(subj, "ID", "")
-            cand = !isempty(lbl) ? lbl : id
-            if occursin(Regex("[pP]at0*$(target_num)(?:[\\s_]|\$)", "i"), cand)
-                return cand
-            end
+            cand = !isempty(get(subj, "label", "")) ? get(subj, "label", "") : get(subj, "ID", "")
+            occursin(re_end, cand) && return cand
+        end
+        for subj in subjects
+            cand = !isempty(get(subj, "label", "")) ? get(subj, "label", "") : get(subj, "ID", "")
+            occursin(re_word, cand) && return cand
         end
     end
     # Fallback to input string
@@ -534,15 +538,20 @@ function get_xnat_downloader()::Downloads.Downloader
 end
 
 """
-    download_file(creds::XnatCredentials, remote_endpoint_or_url, local_dest; progress_cb=nothing) -> Bool
+    download_file(creds::XnatCredentials, remote_endpoint_or_url, local_dest; progress_cb=nothing, backup_local_if_modified=false, remote_sz=nothing, remote_digest="") -> Bool
 
 Streams a file from XNAT to local disk, optionally invoking `progress_cb(total_bytes, dl_bytes)` during download.
+When `backup_local_if_modified=true` and `local_dest` has unsynced local modifications relative to `.xnat_meta.json`
+(or `remote_sz`), moves the existing `local_dest` to a `.local_conflict_<timestamp>.bak` sibling before replacing it.
 """
 function download_file(
     creds::XnatCredentials,
     remote_url_or_endpoint::AbstractString,
     local_dest::AbstractString;
-    progress_cb::Union{Function, Nothing}=nothing
+    progress_cb::Union{Function, Nothing}=nothing,
+    backup_local_if_modified::Bool=false,
+    remote_sz::Union{Integer, Nothing}=nothing,
+    remote_digest::AbstractString=""
 )::Bool
     full_url = startswith(remote_url_or_endpoint, "http") ? String(remote_url_or_endpoint) : "$(creds.server_url)$(remote_url_or_endpoint)"
     dest_path = String(local_dest)
@@ -574,6 +583,18 @@ function download_file(
     end
 
     if download_ok
+        if backup_local_if_modified && _has_unsynced_local_modifications(dest_path, remote_sz, remote_digest)
+            bak_path = "$(dest_path).local_conflict_$(Dates.format(Dates.now(), dateformat"yyyymmdd_HHMMSS")).bak"
+            try
+                mv(dest_path, bak_path; force=true)
+                mp = _xnat_meta_path(dest_path)
+                isfile(mp) && cp(mp, "$(bak_path).xnat_meta.json"; force=true)
+                println("[XNAT-CONFLICT] Local cache had unsynced modifications; backed up to $bak_path before loading newer remote XNAT version.")
+                flush(stdout)
+            catch e_bak
+                @warn "[XNAT-CONFLICT] Failed to back up locally modified cache $dest_path before replacing: $e_bak"
+            end
+        end
         mv(tmp_path, dest_path; force=true)
         return true
     else
@@ -623,11 +644,12 @@ function upload_file(
             end
         end
         try
+            buf = IOBuffer()
             status = open(src_path, "r") do in_io
-                buf = IOBuffer()
                 resp = Downloads.request(full_url; method="PUT", headers=headers, input=in_io, output=buf, timeout=timeout, progress=prog_fn, downloader=dl)
                 Int(resp.status)
             end
+            resp_body = String(take!(buf))
             if status in (200, 201)
                 if progress_cb !== nothing
                     try; progress_cb(file_sz, file_sz); catch; end
@@ -635,6 +657,11 @@ function upload_file(
                 return true
             elseif status == 401 && used_cookie && attempt == 1
                 XnatAuth.ensure_jsession!(creds; force=true) !== nothing && continue
+            end
+            body_snip = first(strip(resp_body), 300)
+            @warn "[XNAT-UPLOAD] PUT $full_url ($(round(file_sz/1048576; digits=1)) MB) returned HTTP $status: $body_snip"
+            if status in (400, 403, 404, 413, 415, 422)
+                return false
             end
             break
         catch e
@@ -645,13 +672,14 @@ function upload_file(
     # Streaming curl -T fallback for multi-GB uploads if Downloads.request hits RequestError
     curl_exe = Sys.which("curl")
     if curl_exe !== nothing
+        err_tmp = tempname() * ".resp"
         try
             sess_headers, used_cookie = XnatAuth.get_session_headers(creds)
             auth_args = used_cookie ?
                 String["-H", "$(sess_headers[1].first): $(sess_headers[1].second)"] :
                 String["-u", "$(creds.alias):$(creds.secret)"]
             cmd = Cmd(vcat(
-                [curl_exe, "-k", "-s", "-o", "/dev/null", "-w", "%{http_code}"],
+                [curl_exe, "-k", "-s", "-o", err_tmp, "-w", "%{http_code}"],
                 auth_args,
                 ["-H", "Expect:", "-H", "Content-Type: $(content_type)", "--connect-timeout", "60", "--speed-time", "120", "--speed-limit", "100", "-T", src_path, full_url]
             ))
@@ -662,12 +690,44 @@ function upload_file(
                 end
                 return true
             end
+            body_snip = isfile(err_tmp) ? first(strip(read(err_tmp, String)), 300) : ""
+            @warn "[XNAT-UPLOAD] curl PUT $full_url ($(round(file_sz/1048576; digits=1)) MB) returned HTTP $code_str: $body_snip"
             return false
         catch e2
             @warn "Curl streaming upload failed to $full_url: $e2"
+        finally
+            isfile(err_tmp) && (try rm(err_tmp; force=true) catch; end)
         end
     end
     return false
+end
+
+"""
+    ensure_subject(creds::XnatCredentials, project_id, subject_label) -> Bool
+
+Ensures a subject with `subject_label` exists in XNAT `project_id`, creating it via
+`PUT /data/projects/{proj}/subjects/{label}` if absent.
+"""
+function ensure_subject(creds::XnatCredentials, project_id::AbstractString, subject_label::AbstractString)::Bool
+    p = resolve_project_id(project_id)
+    s = strip(String(subject_label))
+    (isempty(p) || isempty(s)) && return false
+    subjects = list_subjects(creds, p)
+    for subj in subjects
+        if get(subj, "label", "") == s || get(subj, "ID", "") == s
+            return true
+        end
+    end
+    url = "$(creds.server_url)/data/projects/$p/subjects/$s"
+    headers, _ = XnatAuth.get_session_headers(creds)
+    try
+        buf = IOBuffer()
+        resp = Downloads.request(url; method="PUT", headers=headers, output=buf, timeout=15.0, downloader=Downloads.Downloader(grace=0.0))
+        return resp.status in (200, 201)
+    catch e
+        @warn "Error creating subject $s in $p: $e"
+        return false
+    end
 end
 
 """
@@ -789,10 +849,12 @@ function _read_local_xnat_baseline(local_h5::AbstractString)
             d = lowercase(strip(string(get(meta, "digest", ""))))
             sz = Int64(get(meta, "size", -1))
             mt = Int64(get(meta, "mtime", -1))
-            return (digest=d, size=sz, mtime=mt)
+            lm = strip(string(get(meta, "last_modified", "")))
+            mb = strip(string(get(meta, "modified_by", "")))
+            return (digest=d, size=sz, mtime=mt, last_modified=lm, modified_by=mb)
         catch; end
     end
-    return (digest="", size=Int64(-1), mtime=Int64(-1))
+    return (digest="", size=Int64(-1), mtime=Int64(-1), last_modified="", modified_by="")
 end
 
 function _read_local_xnat_digest(local_h5::AbstractString)::String
@@ -806,7 +868,12 @@ function _read_local_xnat_digest(local_h5::AbstractString)::String
     return ""
 end
 
-function _write_local_xnat_meta(local_h5::AbstractString, digest::AbstractString; last_modified::AbstractString="")
+function _write_local_xnat_meta(
+    local_h5::AbstractString,
+    digest::AbstractString;
+    last_modified::AbstractString="",
+    modified_by::AbstractString=""
+)
     !isfile(local_h5) && return
     d = lowercase(strip(String(digest)))
     try
@@ -815,29 +882,85 @@ function _write_local_xnat_meta(local_h5::AbstractString, digest::AbstractString
                 "size" => Int64(filesize(local_h5)),
                 "mtime" => round(Int64, mtime(local_h5)),
                 "digest" => d,
-                "last_modified" => String(last_modified)
+                "last_modified" => strip(String(last_modified)),
+                "modified_by" => strip(String(modified_by))
             ))
         end
     catch; end
 end
 
-function _compute_local_md5(local_h5::AbstractString)::String
-    (!isfile(local_h5) || Sys.which("md5sum") === nothing) && return ""
-    try
-        out = read(`md5sum $local_h5`, String)
-        parts = split(strip(out))
-        return !isempty(parts) ? lowercase(parts[1]) : ""
-    catch
-        return ""
+function _has_unsynced_local_modifications(
+    dest_path::AbstractString,
+    remote_sz::Union{Integer, Nothing}=nothing,
+    remote_dig::AbstractString=""
+)::Bool
+    (!isfile(dest_path) || filesize(dest_path) <= 0) && return false
+    cur_sz = Int64(filesize(dest_path))
+    cur_mt = round(Int64, mtime(dest_path))
+    baseline = _read_local_xnat_baseline(dest_path)
+    if !isempty(baseline.digest)
+        return (baseline.size > 0 && cur_sz != baseline.size) ||
+               (baseline.mtime > 0 && abs(cur_mt - baseline.mtime) > 5)
     end
+    if remote_sz !== nothing && remote_sz > 0 && cur_sz != Int64(remote_sz)
+        return true
+    end
+    return false
+end
+
+function _compute_local_md5(local_h5::AbstractString)::String
+    !isfile(local_h5) && return ""
+    path_str = String(local_h5)
+    if Sys.which("md5sum") !== nothing
+        try
+            out = read(`md5sum $path_str`, String)
+            parts = split(strip(out))
+            d = !isempty(parts) ? lowercase(strip(parts[1])) : ""
+            occursin(r"^[0-9a-f]{32}$", d) && return d
+        catch; end
+    end
+    if Sys.which("md5") !== nothing
+        try
+            d = lowercase(strip(read(`md5 -q $path_str`, String)))
+            occursin(r"^[0-9a-f]{32}$", d) && return d
+        catch; end
+    end
+    if Sys.which("certutil") !== nothing
+        try
+            out = read(`certutil -hashfile $path_str MD5`, String)
+            for line in split(out, r"\r?\n")
+                cand = lowercase(replace(strip(line), r"\s+" => ""))
+                occursin(r"^[0-9a-f]{32}$", cand) && return cand
+            end
+        catch; end
+    end
+    return ""
+end
+
+function _fetch_remote_status_meta(
+    creds::XnatCredentials,
+    project_id::AbstractString,
+    subject_id::AbstractString
+)
+    try
+        st_j = _xnat_get_json(creds, "/data/projects/$project_id/subjects/$subject_id/resources/ANNOTATIONS/files/status.json"; timeout=4.0)
+        if st_j !== nothing
+            raw_ts = strip(string(get(st_j, "updated_at", get(st_j, "last_modified", ""))))
+            ts_utc = _parse_remote_timestamp_utc(raw_ts)
+            mod_by = strip(string(get(st_j, "modified_by", "")))
+            return (ts_utc=ts_utc, modified_by=mod_by, raw_ts=raw_ts)
+        end
+    catch; end
+    return (ts_utc=nothing, modified_by="", raw_ts="")
 end
 
 """
     get_remote_preprocessed_info(creds, project_id, subject_id)
 
-Returns metadata `(found, size, digest, last_modified_utc, uri)` for the subject's preprocessed HDF5 on XNAT.
-Uses XNAT resource JSON metadata (Size + MD5 digest) and `ANNOTATIONS/files/status.json` timestamp without
-performing HTTP HEAD on multi-GB binary downloads (which can block on XNAT servers).
+Returns metadata `(found, size, digest, last_modified_utc, uri, modified_by, status_last_modified)`
+for the subject's preprocessed HDF5 on XNAT. Uses XNAT resource JSON metadata (Size + MD5 digest)
+and `ANNOTATIONS/files/status.json` metadata without performing HTTP HEAD on multi-GB binary downloads
+(which can block on XNAT servers).
 """
 function get_remote_preprocessed_info(
     creds::XnatCredentials,
@@ -847,15 +970,7 @@ function get_remote_preprocessed_info(
     p = resolve_project_id(project_id)
     s = resolve_subject_label(creds, p, subject_id)
     if isempty(p) || isempty(s)
-        return (found=false, size=Int64(0), digest="", last_modified_utc=nothing, uri="")
-    end
-
-    function _fetch_status_ts()::Union{DateTime, Nothing}
-        st_j = _xnat_get_json(creds, "/data/projects/$p/subjects/$s/resources/ANNOTATIONS/files/status.json"; timeout=4.0)
-        if st_j !== nothing
-            return _parse_remote_timestamp_utc(string(get(st_j, "updated_at", get(st_j, "last_modified", ""))))
-        end
-        return nothing
+        return (found=false, size=Int64(0), digest="", last_modified_utc=nothing, uri="", modified_by="", status_last_modified="")
     end
 
     # 1. Subject-level MEDEYE3D resource
@@ -868,8 +983,8 @@ function get_remote_preprocessed_info(
             remote_sz = something(tryparse(Int64, string(get(r, "Size", "0"))), Int64(0))
             remote_digest = lowercase(strip(string(get(r, "digest", ""))))
             uri = get(r, "URI", "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$fn")
-            ts_utc = _fetch_status_ts()
-            return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=ts_utc, uri=uri)
+            st_meta = _fetch_remote_status_meta(creds, p, s)
+            return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=st_meta.ts_utc, uri=uri, modified_by=st_meta.modified_by, status_last_modified=st_meta.raw_ts)
         end
     end
 
@@ -885,21 +1000,23 @@ function get_remote_preprocessed_info(
                 remote_sz = something(tryparse(Int64, string(get(r, "Size", "0"))), Int64(0))
                 remote_digest = lowercase(strip(string(get(r, "digest", ""))))
                 uri = get(r, "URI", "/data/experiments/$exp_id/resources/MEDEYE3D/files/$fn")
-                ts_utc = _fetch_status_ts()
-                return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=ts_utc, uri=uri)
+                st_meta = _fetch_remote_status_meta(creds, p, s)
+                return (found=true, size=remote_sz, digest=remote_digest, last_modified_utc=st_meta.ts_utc, uri=uri, modified_by=st_meta.modified_by, status_last_modified=st_meta.raw_ts)
             end
         end
     end
 
-    return (found=false, size=Int64(0), digest="", last_modified_utc=nothing, uri="")
+    return (found=false, size=Int64(0), digest="", last_modified_utc=nothing, uri="", modified_by="", status_last_modified="")
 end
 
 """
     is_remote_newer_than_local(creds, project_id, subject_id, local_h5) -> (needs_download::Bool, reason::String)
 
-Checks if the remote XNAT HDF5 is newer (by `status.json` timestamp) or differs in byte size / MD5 digest.
+Checks if the remote XNAT HDF5 differs from the locally synced baseline (by MD5 digest, byte size,
+`status.json` timestamp, or `modified_by`). Remote digest/size mismatches are never masked by a newer
+local `mtime`, preventing stale local edits from hiding newer remote XNAT uploads.
 """
-function _compare_remote_against_local(info, local_h5::AbstractString)::Tuple{Bool, String}
+function _compare_remote_against_local(info, local_h5::AbstractString; current_user::AbstractString="")::Tuple{Bool, String}
     if !isfile(local_h5) || filesize(local_h5) <= 1024
         return (true, "not_cached")
     end
@@ -908,54 +1025,64 @@ function _compare_remote_against_local(info, local_h5::AbstractString)::Tuple{Bo
     local_sz = Int64(filesize(local_h5))
     local_mtime_utc = unix2datetime(mtime(local_h5))
     baseline = _read_local_xnat_baseline(local_h5)
+    remote_mod_by = hasproperty(info, :modified_by) ? strip(string(info.modified_by)) : ""
+    remote_raw_ts = hasproperty(info, :status_last_modified) ? strip(string(info.status_last_modified)) : ""
+    cur_u = strip(string(current_user))
 
-    # When sidecar records the synced XNAT baseline digest (and optional size),
-    # local autosaves that grow/touch local_h5 do not make an unchanged XNAT file "newer".
+    # Branch A: Sidecar records the last-synced XNAT baseline digest (and optional size/status metadata).
+    # Local autosaves that grow/touch local_h5 do not make an unchanged XNAT file "newer",
+    # whereas ANY change on XNAT (digest or size) unconditionally triggers remote refresh.
     if !isempty(info.digest) && !isempty(baseline.digest)
         remote_unchanged = (baseline.digest == info.digest) &&
             (info.size <= 0 || baseline.size <= 0 || baseline.size == info.size)
-        if remote_unchanged
-            if info.last_modified_utc !== nothing && info.last_modified_utc > local_mtime_utc + Second(5)
+        if !remote_unchanged
+            return (true, "digest_changed")
+        end
+        base_ts = _parse_remote_timestamp_utc(baseline.last_modified)
+        if info.last_modified_utc !== nothing
+            if base_ts !== nothing
+                if info.last_modified_utc > base_ts + Second(5)
+                    return (true, "remote_newer")
+                end
+            elseif info.last_modified_utc > local_mtime_utc + Second(5)
                 return (true, "remote_newer")
             end
-            return (false, "up_to_date")
-        elseif info.last_modified_utc === nothing || info.last_modified_utc >= local_mtime_utc - Second(5)
-            return (true, "digest_changed")
-        else
-            return (false, "up_to_date")
         end
+        if !isempty(remote_mod_by) && !isempty(baseline.modified_by) && lowercase(remote_mod_by) != lowercase(baseline.modified_by)
+            return (true, "remote_modified_by_changed")
+        end
+        return (false, "up_to_date")
     end
 
-    if info.last_modified_utc !== nothing
-        if info.last_modified_utc > local_mtime_utc + Second(5)
-            return (true, "remote_newer")
-        elseif info.size > 0 && local_sz != info.size && info.last_modified_utc >= local_mtime_utc - Second(5)
+    # Branch B: No baseline digest sidecar yet.
+    if info.last_modified_utc !== nothing && info.last_modified_utc > local_mtime_utc + Second(5)
+        return (true, "remote_newer")
+    end
+    if !isempty(remote_mod_by) && !isempty(cur_u) && lowercase(remote_mod_by) != lowercase(cur_u)
+        return (true, "remote_modified_by_changed")
+    end
+    if info.size > 0 && local_sz != info.size
+        # Only treat size mismatch without a sidecar as remote change when local is smaller
+        # (truncated/incomplete) or when remote status isn't older than local mtime.
+        # Locally-saved HDF5s grow via lesion edits without changing remote XNAT.
+        if local_sz < info.size || (info.last_modified_utc !== nothing && info.last_modified_utc >= local_mtime_utc - Second(5))
             return (true, "size_changed")
         end
-    elseif info.size > 0 && local_sz != info.size
-        return (true, "size_changed")
+        return (false, "up_to_date")
     end
 
-    # When size matches (and local file is not newer than status.json), verify MD5 digest
     if !isempty(info.digest)
         local_dig = _read_local_xnat_digest(local_h5)
         if !isempty(local_dig)
-            if local_dig != info.digest
-                # Only treat digest mismatch as remote_newer if remote wasn't explicitly older than local edit
-                if info.last_modified_utc === nothing || info.last_modified_utc >= local_mtime_utc - Second(5)
-                    return (true, "digest_changed")
-                end
+            return local_dig != info.digest ? (true, "digest_changed") : (false, "up_to_date")
+        end
+        comp_dig = _compute_local_md5(local_h5)
+        if !isempty(comp_dig)
+            if comp_dig != info.digest
+                return (true, "digest_changed")
             end
+            _write_local_xnat_meta(local_h5, comp_dig; last_modified=remote_raw_ts, modified_by=remote_mod_by)
             return (false, "up_to_date")
-        elseif info.last_modified_utc === nothing
-            # No remote timestamp and no cached sidecar digest yet: compute once and cache sidecar
-            comp_dig = _compute_local_md5(local_h5)
-            if !isempty(comp_dig)
-                _write_local_xnat_meta(local_h5, comp_dig)
-                if comp_dig != info.digest
-                    return (true, "digest_changed")
-                end
-            end
         end
     end
 
@@ -972,7 +1099,7 @@ function is_remote_newer_than_local(
         return (true, "not_cached")
     end
     info = get_remote_preprocessed_info(creds, project_id, subject_id)
-    return _compare_remote_against_local(info, local_h5)
+    return _compare_remote_against_local(info, local_h5; current_user=creds.username)
 end
 
 function _download_from_medeye3d_resource(
@@ -994,9 +1121,14 @@ function _download_from_medeye3d_resource(
         local_sz = Int64(filesize(dest_path))
         rd = lowercase(strip(string(remote_digest)))
         baseline = _read_local_xnat_baseline(dest_path)
-        if !isempty(rd) && !isempty(baseline.digest) && baseline.digest == rd &&
-           (remote_sz === nothing || remote_sz <= 0 || baseline.size <= 0 || baseline.size == remote_sz)
-            return true
+        if !isempty(rd) && !isempty(baseline.digest)
+            if baseline.digest != rd
+                println("[XNAT] Cached HDF5 baseline MD5 ($(baseline.digest)) != remote XNAT MD5 ($rd); downloading new version..."); flush(stdout)
+                return false
+            end
+            if remote_sz === nothing || remote_sz <= 0 || baseline.size <= 0 || baseline.size == remote_sz
+                return true
+            end
         end
         if remote_sz !== nothing && remote_sz > 0 && local_sz != remote_sz
             println("[XNAT] Cached HDF5 size ($local_sz) != remote XNAT size ($remote_sz); downloading new version..."); flush(stdout)
@@ -1004,12 +1136,30 @@ function _download_from_medeye3d_resource(
         end
         if !isempty(rd)
             ld = _read_local_xnat_digest(dest_path)
-            if !isempty(ld) && ld != rd
-                println("[XNAT] Cached HDF5 MD5 ($ld) != remote XNAT MD5 ($rd); downloading new version..."); flush(stdout)
+            if !isempty(ld)
+                if ld != rd
+                    println("[XNAT] Cached HDF5 MD5 ($ld) != remote XNAT MD5 ($rd); downloading new version..."); flush(stdout)
+                    return false
+                end
+                return true
+            end
+            comp = _compute_local_md5(dest_path)
+            if !isempty(comp) && comp != rd
+                println("[XNAT] Cached HDF5 computed MD5 ($comp) != remote XNAT MD5 ($rd); downloading new version..."); flush(stdout)
                 return false
             end
         end
         return true
+    end
+
+    function _record_downloaded_meta!(remote_dig::AbstractString)
+        isempty(strip(string(remote_dig))) && return
+        if filename_pred === _is_preprocessed_h5_filename
+            st_meta = _fetch_remote_status_meta(creds, p, s)
+            _write_local_xnat_meta(dest_path, remote_dig; last_modified=st_meta.raw_ts, modified_by=st_meta.modified_by)
+        else
+            _write_local_xnat_meta(dest_path, remote_dig)
+        end
     end
 
     # 1. Search in subject MEDEYE3D resource
@@ -1024,8 +1174,8 @@ function _download_from_medeye3d_resource(
                 remote_dig = string(get(r, "digest", ""))
                 uri = get(r, "URI", "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files/$fn")
                 _should_skip_existing(remote_sz, remote_dig) && return true
-                if download_file(creds, uri, dest_path; progress_cb=progress_cb)
-                    !isempty(remote_dig) && _write_local_xnat_meta(dest_path, remote_dig)
+                if download_file(creds, uri, dest_path; progress_cb=progress_cb, backup_local_if_modified=true, remote_sz=remote_sz, remote_digest=remote_dig)
+                    _record_downloaded_meta!(remote_dig)
                     return true
                 end
             end
@@ -1047,8 +1197,8 @@ function _download_from_medeye3d_resource(
                 uri = get(r, "URI", "/data/experiments/$exp_id/resources/MEDEYE3D/files/$fn")
                 _should_skip_existing(remote_sz, remote_dig) && return true
                 println("[XNAT] Downloading $fn from experiment $exp_id")
-                if download_file(creds, uri, dest_path; progress_cb=progress_cb)
-                    !isempty(remote_dig) && _write_local_xnat_meta(dest_path, remote_dig)
+                if download_file(creds, uri, dest_path; progress_cb=progress_cb, backup_local_if_modified=true, remote_sz=remote_sz, remote_digest=remote_dig)
+                    _record_downloaded_meta!(remote_dig)
                     return true
                 end
             end
@@ -1133,7 +1283,8 @@ function _upload_to_medeye3d_resource(
     s = resolve_subject_label(creds, p, subject_id)
 
     # 1. Try subject-level resource
-    if ensure_subject_resource(creds, p, s, "MEDEYE3D")
+    subj_res_ok = ensure_subject_resource(creds, p, s, "MEDEYE3D")
+    if subj_res_ok
         target_fname = _resolve_upload_target_fname(
             creds,
             "/data/projects/$p/subjects/$s/resources/MEDEYE3D/files?format=json",
@@ -1168,7 +1319,11 @@ function _upload_to_medeye3d_resource(
         return upload_file(creds, remote_url, h5_path; progress_cb=progress_cb)
     end
 
-    @warn "Cannot access or create MEDEYE3D resource on remote XNAT for $p/$s. Remote upload skipped."
+    if subj_res_ok
+        @warn "Subject MEDEYE3D upload failed for $p/$s (file=$(basename(h5_path)), $(round(filesize(h5_path)/1048576; digits=1)) MB); no experiment fallback succeeded."
+    else
+        @warn "Cannot access or create MEDEYE3D resource on remote XNAT for $p/$s. Remote upload skipped."
+    end
     return false
 end
 
@@ -1191,10 +1346,16 @@ function upload_preprocessed_hdf5(
     ok = _upload_to_medeye3d_resource(creds, p, s, local_h5, "$(s)_preprocessed.h5"; progress_cb=progress_cb, filename_pred=_is_preprocessed_h5_filename)
     if ok && isfile(local_h5)
         dig = _compute_local_md5(local_h5)
+        if isempty(dig)
+            try
+                dig = get_remote_preprocessed_info(creds, p, s).digest
+            catch; end
+        end
         !isempty(dig) && _write_local_xnat_meta(
             local_h5,
             dig;
-            last_modified=Dates.format(Dates.now(Dates.UTC), dateformat"yyyy-mm-dd\THH:MM:SS")
+            last_modified=Dates.format(Dates.now(Dates.UTC), dateformat"yyyy-mm-dd\THH:MM:SS") * "Z",
+            modified_by=creds.username
         )
     end
     return ok
@@ -1519,14 +1680,14 @@ function prefetch_all_project_hdf5(
             continue
         end
 
-        # Attempt download (force=true when remote timestamp is newer so updated files are fetched)
+        # Attempt download (force=true when cached locally and remote differs by timestamp, digest, size, or modified_by)
         try
             mkpath(cache_dir)
-            dl_ok = download_preprocessed_hdf5(creds, p, subj_label, target_h5; force=(dl_reason == "remote_newer"))
+            dl_ok = download_preprocessed_hdf5(creds, p, subj_label, target_h5; force=was_cached)
             if dl_ok && isfile(target_h5) && filesize(target_h5) > 1024
                 try
                     edits_dest = joinpath(cache_dir, "$(clean_s)_preprocessed_lesion_edits.h5")
-                    download_lesion_edits_hdf5(creds, p, subj_label, edits_dest; force=false)
+                    download_lesion_edits_hdf5(creds, p, subj_label, edits_dest; force=(was_cached && needs_dl))
                 catch; end
                 ok_count += 1
                 sz_mb = round(filesize(target_h5) / 1024 / 1024, digits=1)

@@ -1,7 +1,9 @@
 using Test
 using HDF5
 using JSON
+using Sockets
 using MedEye3d
+import MedEye3d.XnatAuth as XA
 import MedEye3d.XnatClient as XC
 import MedEye3d.LesionMetadataWindow as LMW
 import MedEye3d.SegmentationDisplay.MakieEventHandlers as MEH
@@ -132,6 +134,25 @@ import MedEye3d.SegmentationDisplay.MakieEventHandlers as MEH
                 @test "Pear-shaped Custom" in co_ln["Shape"]
                 @test "LN Axis Custom" in co_ln["Orientation"]
             end
+
+            # 3. GLOBAL_CUSTOM_FIELDS_PATH is defined and empty _custom_fields_cache[] does NOT throw UndefVarError
+            @test isdefined(LMW, :GLOBAL_CUSTOM_FIELDS_PATH)
+            @test endswith(LMW.GLOBAL_CUSTOM_FIELDS_PATH, ".medeye3d_custom_fields.json")
+            empty!(LMW._custom_fields_cache[])
+            tmp_h5_empty_cf = joinpath(tmpdir, "Pat23_empty_cf.h5")
+            HDF5.h5open(tmp_h5_empty_cf, "w") do f
+                create_group(f, "_meta_")
+            end
+            LMW.persist_to_active_dataset_h5!(db, tmp_h5_empty_cf)
+            HDF5.h5open(tmp_h5_empty_cf, "r") do f
+                @test haskey(f, "_meta_/lesion_annotations.json")
+                @test haskey(f, "_meta_/modification_status.json")
+            end
+            tmp_h5_ln_empty_cf = joinpath(tmpdir, "Pat23_ln_empty_cf.h5")
+            HDF5.h5open(tmp_h5_ln_empty_cf, "w") do f
+                create_group(f, "_meta_")
+            end
+            @test LMW.save_ln_validations(ln_db, tmp_h5_ln_empty_cf) == true
         finally
             if orig_env === nothing
                 delete!(ENV, "MEDEYE3D_CUSTOM_OPTIONS_PATH")
@@ -152,10 +173,127 @@ import MedEye3d.SegmentationDisplay.MakieEventHandlers as MEH
         lmw_src = read(joinpath(dirname(@__DIR__), "src", "display", "LesionMetadataWindow.jl"), String)
         @test occursin("_flush_lesion!(cur_lid_live; enqueue_async=false)", lmw_src)
         @test occursin("LA_mod.save_matches_to_h5(h5_active)", lmw_src)
+        @test occursin("compact_hdf5_lossless!(p_c)", lmw_src)
         @test occursin("XnatClient.sync_custom_options_to_xnat(creds, proj, subj, local_opts_snap)", lmw_src)
         @test occursin("XnatClient.sync_metadata_presets_to_xnat(creds, proj, subj, local_presets_snap)", lmw_src)
         @test occursin("XnatClient.upload_preprocessed_hdf5(creds, proj, subj, h5_active", lmw_src)
         @test occursin("_pending_post_upload_persist", lmw_src)
         @test occursin("_pull_and_merge_remote_shared_options!", lmw_src)
+    end
+
+    @testset "Lossless HDF5 compaction reclaims dead space without altering any data or attributes" begin
+        if Sys.which("h5repack") !== nothing
+            tmpdir = mktempdir()
+            try
+                h5_bloat = joinpath(tmpdir, "bloated_test.h5")
+                vol_f32 = reshape(Float32.(collect(1:(32 * 64 * 64))) .* 0.125f0, 32, 64, 64)
+                mask_i16 = Int16.(mod.(reshape(1:(32 * 64 * 64), 32, 64, 64), 17))
+                meta_ann = JSON.json(Dict("1" => Dict("BaseAnatomy" => "rib 5 (UBERON)", "Certainty" => "8")), 2)
+
+                HDF5.h5open(h5_bloat, "w") do f
+                    attrs(f)["root_tag"] = "Pat23_test"
+                    grp_b = create_group(f, "BASELINE")
+                    attrs(grp_b)["spacing"] = Float64[1.5, 1.5, 3.0]
+                    ds_v = create_dataset(grp_b, "SUV_PET_Image_0.nii.gz", Float32, size(vol_f32); chunk=(16, 32, 32), compress=3)
+                    write(ds_v, vol_f32)
+                    attrs(ds_v)["unit"] = "SUV"
+                    ds_m = create_dataset(grp_b, "mask", Int16, size(mask_i16); chunk=(16, 32, 32), compress=3)
+                    write(ds_m, mask_i16)
+                    attrs(ds_m)["labels"] = Int32[1, 2, 5]
+
+                    meta = create_group(f, "_meta_")
+                    meta["lesion_annotations.json"] = meta_ann
+                end
+
+                # Induce >64 MB of unreferenced HDF5 dead space trapped before tail writes (matching _meta_ rewrite bloat)
+                scratch = UInt8.(mod.(1:(12 * 1024 * 1024), 251))
+                for iter in 1:7
+                    HDF5.h5open(h5_bloat, "r+") do f
+                        f["_tmp_bloat_$(iter)"] = scratch
+                        f["_meta_/tail_$(iter)"] = "anchor_$(iter)"
+                        delete_object(f, "_tmp_bloat_$(iter)")
+                    end
+                end
+
+                # Direct unit check of attribute collection (catches any regression in HDF5.attributes indexing)
+                src_mf = HDF5.h5open(h5_bloat, "r") do f
+                    LMW._collect_hdf5_manifest(f)
+                end
+                @test src_mf.groups["/"]["root_tag"] == "Pat23_test"
+                @test src_mf.datasets["/BASELINE/mask"].attrs["labels"] == Int32[1, 2, 5]
+
+                res = LMW.compact_hdf5_lossless!(h5_bloat)
+                @test res.compacted == true
+                @test res.reason == "ok"
+                @test res.after_bytes < res.before_bytes
+                @test res.before_bytes - res.after_bytes >= 64 * 1024 * 1024
+
+                # Bit-for-bit equality check on every dataset and attribute
+                HDF5.h5open(h5_bloat, "r") do f
+                    @test attrs(f)["root_tag"] == "Pat23_test"
+                    @test attrs(f["BASELINE"])["spacing"] == Float64[1.5, 1.5, 3.0]
+                    @test isequal(read(f["BASELINE/SUV_PET_Image_0.nii.gz"]), vol_f32)
+                    @test attrs(f["BASELINE/SUV_PET_Image_0.nii.gz"])["unit"] == "SUV"
+                    @test isequal(read(f["BASELINE/mask"]), mask_i16)
+                    @test attrs(f["BASELINE/mask"])["labels"] == Int32[1, 2, 5]
+                    @test read(f["_meta_/lesion_annotations.json"]) == meta_ann
+                    @test read(f["_meta_/tail_7"]) == "anchor_7"
+                end
+
+                # Second pass should be a fast no-op
+                res2 = LMW.compact_hdf5_lossless!(h5_bloat)
+                @test res2.compacted == false
+                @test res2.reason == "already_compact"
+            finally
+                rm(tmpdir; recursive=true, force=true)
+            end
+        else
+            @test_skip Sys.which("h5repack") !== nothing
+        end
+    end
+
+    @testset "XnatClient.upload_file surfaces explicit HTTP 413 without redundant curl retry" begin
+        req_count = Threads.Atomic{Int}(0)
+        srv = Sockets.listen(Sockets.IPv4(127, 0, 0, 1), 0)
+        port = Int(Sockets.getsockname(srv)[2])
+        accept_task = Threads.@spawn begin
+            try
+                while isopen(srv)
+                    sock = accept(srv)
+                    Threads.atomic_add!(req_count, 1)
+                    try
+                        clen = 0
+                        while true
+                            line = readline(sock)
+                            isempty(strip(line)) && break
+                            m = match(r"^Content-Length:\s*(\d+)"i, line)
+                            if m !== nothing
+                                clen = parse(Int, m.captures[1])
+                            end
+                        end
+                        clen > 0 && read(sock, clen)
+                        body = "Entity too large"
+                        write(sock, "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: $(length(body))\r\nConnection: close\r\n\r\n$(body)")
+                        flush(sock)
+                    catch
+                    finally
+                        try close(sock) catch; end
+                    end
+                end
+            catch
+            end
+        end
+
+        tmp_payload = tempname() * ".h5"
+        write(tmp_payload, rand(UInt8, 4096))
+        try
+            mock_creds = XA.XnatCredentials(server_url="http://127.0.0.1:$(port)", alias="test", secret="secret", username="tester")
+            ok = XC.upload_file(mock_creds, "/data/projects/P/subjects/S/resources/MEDEYE3D/files/test.h5", tmp_payload)
+            @test ok == false
+            @test req_count[] == 1
+        finally
+            try close(srv) catch; end
+            try rm(tmp_payload; force=true) catch; end
+        end
     end
 end

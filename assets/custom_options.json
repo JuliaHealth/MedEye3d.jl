@@ -44,7 +44,8 @@
         "Internal Iliac",
         "External Iliac",
         "Common Iliac",
-        "Cervical / Neck"
+        "Cervical / Neck",
+        "Prostate Transition Zone (TZ)"
     ],
     "Alternative Hypothesis (False Positive)": [
         "Technical Artifact from foreign body",

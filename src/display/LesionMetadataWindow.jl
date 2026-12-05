@@ -76,7 +76,7 @@ struct LoadDBMessage <: DBMessage
     LoadDBMessage(path_json::String, reply_channel::Channel{Dict}, path_hdf5::String=DEFAULT_HDF5_PATH) = new(path_json, reply_channel, path_hdf5)
 end
 
-export create_metadata_window, load_annotations, save_annotations, load_annotations_hdf5, save_annotations_hdf5, persist_to_active_dataset_h5!, get_lesion_state, display_metadata_window, parse_lesion_id, focus_metadata_window!
+export create_metadata_window, load_annotations, save_annotations, load_annotations_hdf5, save_annotations_hdf5, persist_to_active_dataset_h5!, get_lesion_state, display_metadata_window, parse_lesion_id, focus_metadata_window!, compact_hdf5_lossless!
 
 const _HDF5_MAGIC = UInt8[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
 
@@ -177,6 +177,173 @@ function _select_healthy_local_h5_candidate(
         end
     end
     return nothing
+end
+
+function _read_hdf5_attrs_dict(obj)::Dict{String, Any}
+    out = Dict{String, Any}()
+    try
+        ad = HDF5.attrs(obj)
+        for ak in keys(ad)
+            out[string(ak)] = ad[ak]
+        end
+    catch
+    end
+    return out
+end
+
+function _hdf5_attrs_equal(a::Dict{String, Any}, b::Dict{String, Any})::Bool
+    keys(a) == keys(b) || return false
+    for k in keys(a)
+        isequal(a[k], b[k]) || return false
+    end
+    return true
+end
+
+function _collect_hdf5_manifest(file::HDF5.File)
+    groups = Dict{String, Dict{String, Any}}()
+    datasets = Dict{String, Any}()
+    live_bytes = Ref{Int64}(0)
+
+    groups["/"] = _read_hdf5_attrs_dict(file)
+
+    function _walk(parent, prefix::String)
+        for name in sort(collect(keys(parent)))
+            full_path = prefix == "/" ? "/" * string(name) : prefix * "/" * string(name)
+            obj = parent[name]
+            if obj isa HDF5.Group
+                groups[full_path] = _read_hdf5_attrs_dict(obj)
+                _walk(obj, full_path)
+            elseif obj isa HDF5.Dataset
+                sb = Int64(HDF5.API.h5d_get_storage_size(obj.id))
+                live_bytes[] += sb
+                datasets[full_path] = (
+                    dims = size(obj),
+                    dtype = eltype(obj),
+                    attrs = _read_hdf5_attrs_dict(obj),
+                    storage_bytes = sb
+                )
+            end
+        end
+    end
+
+    _walk(file, "/")
+    return (groups=groups, datasets=datasets, live_bytes=live_bytes[])
+end
+
+function _verify_compacted_hdf5(src_path::AbstractString, dst_path::AbstractString, src_manifest)::Bool
+    dst_manifest = HDF5.h5open(dst_path, "r") do f_dst
+        _collect_hdf5_manifest(f_dst)
+    end
+    keys(src_manifest.groups) == keys(dst_manifest.groups) || return false
+    for g in keys(src_manifest.groups)
+        _hdf5_attrs_equal(src_manifest.groups[g], dst_manifest.groups[g]) || return false
+    end
+    keys(src_manifest.datasets) == keys(dst_manifest.datasets) || return false
+    for (p, s_ds) in src_manifest.datasets
+        d_ds = dst_manifest.datasets[p]
+        s_ds.dims == d_ds.dims || return false
+        s_ds.dtype == d_ds.dtype || return false
+        _hdf5_attrs_equal(s_ds.attrs, d_ds.attrs) || return false
+        (s_ds.storage_bytes > 0 && d_ds.storage_bytes <= 0) && return false
+    end
+
+    HDF5.h5open(src_path, "r") do f_src
+        HDF5.h5open(dst_path, "r") do f_dst
+            for (p, s_ds) in src_manifest.datasets
+                rel = lstrip(p, '/')
+                is_meta = startswith(p, "/_meta_/") || startswith(rel, "_meta_/")
+                if is_meta || s_ds.storage_bytes <= 4 * 1024 * 1024
+                    isequal(read(f_src[rel]), read(f_dst[rel])) || return false
+                elseif !isempty(s_ds.dims) && all(>(0), s_ds.dims)
+                    last_dim = s_ds.dims[end]
+                    prefix_colons = ntuple(_ -> Colon(), length(s_ds.dims) - 1)
+                    ds_src = f_src[rel]
+                    ds_dst = f_dst[rel]
+                    for sl in unique((1, cld(last_dim, 2), last_dim))
+                        isequal(ds_src[prefix_colons..., sl], ds_dst[prefix_colons..., sl]) || return false
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
+"""
+    compact_hdf5_lossless!(h5_path; min_reclaim_ratio=0.15, min_reclaim_bytes=64*1024*1024, force=false)
+
+Runs bit-for-bit lossless `h5repack` (without lossy filters) to reclaim unreferenced free-space
+holes left by repeated `delete_object`/rewrite cycles, verifying all groups, attributes, dataset
+shapes/dtypes, `_meta_/*` payloads, and datasets before atomically swapping `h5_path`.
+"""
+function compact_hdf5_lossless!(
+    h5_path::AbstractString;
+    min_reclaim_ratio::Float64=0.15,
+    min_reclaim_bytes::Int64=Int64(64 * 1024 * 1024),
+    force::Bool=false
+)
+    path_s = String(h5_path)
+    if isempty(path_s) || !isfile(path_s)
+        return (compacted=false, reason="missing", before_bytes=Int64(0), after_bytes=Int64(0), live_bytes=Int64(0))
+    end
+    h5repack_bin = Sys.which("h5repack")
+    if h5repack_bin === nothing
+        sz = Int64(filesize(path_s))
+        return (compacted=false, reason="no_h5repack", before_bytes=sz, after_bytes=sz, live_bytes=sz)
+    end
+
+    disk_bytes, mt_before, src_manifest = lock(_MEH._hdf5_io_lock) do
+        sz = Int64(filesize(path_s))
+        mt = mtime(path_s)
+        mf = HDF5.h5open(path_s, "r") do f
+            _collect_hdf5_manifest(f)
+        end
+        (sz, mt, mf)
+    end
+
+    dead_bytes = max(Int64(0), disk_bytes - src_manifest.live_bytes)
+    if !force && (dead_bytes < min_reclaim_bytes || (dead_bytes / max(1, disk_bytes)) < min_reclaim_ratio)
+        return (compacted=false, reason="already_compact", before_bytes=disk_bytes, after_bytes=disk_bytes, live_bytes=src_manifest.live_bytes)
+    end
+
+    tmp_out = "$(path_s).repack.$(getpid())_$(round(Int, time() * 1000)).tmp"
+    try
+        run(pipeline(`$h5repack_bin $path_s $tmp_out`; stdout=devnull, stderr=devnull))
+        if !isfile(tmp_out) || filesize(tmp_out) <= 1024
+            return (compacted=false, reason="repack_failed", before_bytes=disk_bytes, after_bytes=disk_bytes, live_bytes=src_manifest.live_bytes)
+        end
+        after_bytes = Int64(filesize(tmp_out))
+        if after_bytes >= disk_bytes
+            return (compacted=false, reason="no_size_reduction", before_bytes=disk_bytes, after_bytes=disk_bytes, live_bytes=src_manifest.live_bytes)
+        end
+        ok_verify = try
+            lock(_MEH._hdf5_io_lock) do
+                _verify_compacted_hdf5(path_s, tmp_out, src_manifest)
+            end
+        catch e
+            @warn "Lossless HDF5 compaction verification failed for $path_s: $e"
+            false
+        end
+        if !ok_verify
+            return (compacted=false, reason="verification_failed", before_bytes=disk_bytes, after_bytes=disk_bytes, live_bytes=src_manifest.live_bytes)
+        end
+        swapped = lock(_MEH._hdf5_io_lock) do
+            if !isfile(path_s) || mtime(path_s) != mt_before || Int64(filesize(path_s)) != disk_bytes
+                return false
+            end
+            mv(tmp_out, path_s; force=true)
+            return true
+        end
+        if !swapped
+            return (compacted=false, reason="concurrent_modification", before_bytes=disk_bytes, after_bytes=disk_bytes, live_bytes=src_manifest.live_bytes)
+        end
+        return (compacted=true, reason="ok", before_bytes=disk_bytes, after_bytes=after_bytes, live_bytes=src_manifest.live_bytes)
+    catch e
+        @warn "Lossless HDF5 compaction failed for $path_s: $e"
+        return (compacted=false, reason="error", before_bytes=disk_bytes, after_bytes=disk_bytes, live_bytes=src_manifest.live_bytes)
+    finally
+        isfile(tmp_out) && (try rm(tmp_out; force=true) catch; end)
+    end
 end
 
 # ── Skip no-op Observable updates (each avoided update saves ~1-5ms) ─────────
@@ -803,6 +970,7 @@ const DEFAULT_HDF5_PATH   = joinpath(homedir(), "medeye3d_lesion_annotations.h5"
 # ANATOMY_MAPPING_PATH resolved dynamically via get_anatomy_mapping_path()
 const GLOBAL_CUSTOM_OPTS_PATH = joinpath(homedir(), ".medeye3d_custom_options.json")
 const GLOBAL_METADATA_PRESETS_PATH = joinpath(homedir(), ".medeye3d_metadata_presets.json")
+const GLOBAL_CUSTOM_FIELDS_PATH = joinpath(homedir(), ".medeye3d_custom_fields.json")
 
 const _custom_opts_cache = Ref{Dict{String,Any}}(Dict{String,Any}())
 const _custom_fields_cache = Ref{Dict{String,String}}(Dict{String,String}())
@@ -4165,7 +4333,9 @@ function searchable_menu(g, row, cols;
         fts_table = "anatomy_fts",
         allow_custom::Bool = true,
         suppress_selection_ref::Union{Nothing, Ref{Bool}} = nothing,
-        fontsize = 10)
+        fontsize = 10,
+        width = nothing,
+        tellwidth::Bool = true)
 
     # Snapshot original full options
     opts_vec = options isa Observable ? copy(options[]) : collect(String, options)
@@ -4177,10 +4347,20 @@ function searchable_menu(g, row, cols;
     init_opts = length(all_opts[]) > 150 ?
         vcat(all_opts[][1:MAX_INIT], ["(type to filter $(length(all_opts[])) items...)"]) :
         copy(all_opts[])
-    menu = Menu(g[row, cols];
-        options  = init_opts,
-        default  = default,
-        fontsize = fontsize)
+    menu = if width === nothing
+        Menu(g[row, cols];
+            options   = init_opts,
+            default   = default,
+            fontsize  = fontsize,
+            tellwidth = tellwidth)
+    else
+        Menu(g[row, cols];
+            options   = init_opts,
+            default   = default,
+            fontsize  = fontsize,
+            width     = width,
+            tellwidth = tellwidth)
+    end
 
     filter_buf = Ref("")
 
@@ -5319,9 +5499,12 @@ function create_metadata_window(
 
     xnat_r3 = nr!()
     lbl_subj = Label(g[xnat_r3, 1], "Patient:", fontsize = 10, halign = :left, color = SUBTXT)
-    menu_xnat_subj = searchable_menu(g, xnat_r3, 2:3; options = xnat_subjects, default = "(Select Project First)", fts_table = "patient_fts", allow_custom = false, suppress_selection_ref = is_filtering_patients, fontsize = 10)
-    lbl_xnat_subj_status = Label(g[xnat_r3, 4], xnat_subject_status_text, fontsize = 9, color = xnat_subject_status_color, halign = :center)
+    menu_xnat_subj = searchable_menu(g, xnat_r3, 2:4; options = xnat_subjects, default = "(Select Project First)", fts_table = "patient_fts", allow_custom = false, suppress_selection_ref = is_filtering_patients, fontsize = 10, tellwidth = false)
     rowsize!(g, xnat_r3, Fixed(28)); register_fixed_row!(xnat_r3, 28)
+
+    xnat_r3_status = nr!()
+    lbl_xnat_subj_status = Label(g[xnat_r3_status, 2:4], xnat_subject_status_text, fontsize = 9, color = xnat_subject_status_color, halign = :left, tellwidth = false)
+    rowsize!(g, xnat_r3_status, Fixed(20)); register_fixed_row!(xnat_r3_status, 20)
 
     xnat_r_search = nr!()
     lbl_search = Label(g[xnat_r_search, 1], "Search/Load:", fontsize = 10, halign = :left, color = SUBTXT)
@@ -5460,11 +5643,17 @@ function create_metadata_window(
             filtered = _rank_best_overlap_matches(q, filtered; limit = max(length(filtered), 50))
         end
         
+        prev_sid = menu_xnat_subj.selection[] === nothing ? "" : _parse_subject_id(string(menu_xnat_subj.selection[]))
         is_filtering_patients[] = true
         try
             new_subj_list = isempty(filtered) ? ["(No matching patients)"] : filtered
             xnat_subjects[] = new_subj_list
-            menu_xnat_subj.options[] = new_subj_list
+            if !menu_xnat_subj.is_open[] && !isempty(prev_sid)
+                match_idx = findfirst(s -> _parse_subject_id(s) == prev_sid, menu_xnat_subj.options[])
+                if match_idx !== nothing
+                    _set_menu_idx!(menu_xnat_subj, match_idx)
+                end
+            end
         finally
             is_filtering_patients[] = false
         end
@@ -5521,6 +5710,21 @@ function create_metadata_window(
         _is_switching_case[] = true
         try
             try
+                _MEH_mod = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
+                # Flush any pending dirty masks/anatomy/bone subsegments for the outgoing patient
+                # BEFORE rebinding h5_path_ref[] to the incoming patient HDF5.
+                try
+                    if !isempty(_MEH_mod.dirty_mask_tps) || !isempty(_MEH_mod.dirty_anatomy_tps) || !isempty(_MEH_mod.dirty_bone_subsegs)
+                        _MEH_mod.flush_all_dirty_masks!()
+                    end
+                catch e
+                    @debug "Outgoing flush_all_dirty_masks! skipped on switch: $e"
+                end
+                try
+                    empty!(_MEH_mod.dirty_mask_tps)
+                    empty!(_MEH_mod.dirty_anatomy_tps)
+                    empty!(_MEH_mod.dirty_bone_subsegs)
+                catch; end
                 empty!(_cached_lesion_ids)
                 empty!(_MASK_IDS_CACHE)
                 empty!(_organ_classification_cache)
@@ -5528,7 +5732,6 @@ function create_metadata_window(
                 empty!(_lesion_suv_metrics_cache)
                 empty!(_volume_cache)
                 _current_displayed_lid[] = -1
-                _MEH_mod = parentmodule(@__MODULE__).SegmentationDisplay.MakieEventHandlers
                 _MEH_mod.h5_path_ref[] = target_h5
                 _MEH_mod.h5_save_path_ref[] = target_h5
                 _MEH_mod.patient_id[] = basename(target_h5)
@@ -5779,7 +5982,7 @@ function create_metadata_window(
 
             # Ensure preprocessed HDF5 is present at target_h5
             if !isfile(target_h5)
-                m_pat_sub = match(r"[pP]at\d+", subj)
+                m_pat_sub = match(r"[pP]at\d+$", subj)
                 short_pat_sub = m_pat_sub !== nothing ? "Pat" * match(r"\d+", m_pat_sub.match).match : subj
                 candidate_paths = String[
                     joinpath("/tmp", "medeye3d_xnat_preproc", proj, subj, "$(subj)_preprocessed.h5"),
@@ -5787,11 +5990,12 @@ function create_metadata_window(
                     joinpath(target_dir, "preprocessed_volumes.h5"),
                     joinpath("/tmp", "xnat_work", proj, subj, "preprocessed_volumes.h5"),
                     joinpath("/tmp", "xnat_work", proj, subj, "$(subj)_preprocessed.h5"),
-                    ((proj == "FDM_DPI-2024-7-KRN_Lu177_PSMA_PIPELINE" || proj == "Lu177_PSMA_PIPELINE") && occursin(r"[pP]at_?6"i, subj)) ?
+                    ((proj == "FDM_DPI-2024-7-KRN_Lu177_PSMA_PIPELINE" || proj == "Lu177_PSMA_PIPELINE") && occursin(r"[pP]at_?6$"i, subj)) ?
                         joinpath(dirname(dirname(@__DIR__)), "data", "pat_6_files", "preprocessed_volumes.h5") : "",
-                    ((proj == "FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal_PIPELINE") && (occursin(r"[pP]at_?1"i, subj) || subj == "psma_patient_all_tp")) ?
+                    ((proj == "FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal_PIPELINE") && (occursin(r"[pP]at_?1$"i, subj) || subj == "psma_patient_all_tp")) ?
                         joinpath(dirname(dirname(@__DIR__)), "data", "cases", "psma_patient_all_tp", "preprocessed_volumes.h5") : "",
-                    joinpath(dirname(dirname(@__DIR__)), "data", "cases", "Prostata_bimodal", short_pat_sub, "preprocessed_volumes.h5")
+                    m_pat_sub !== nothing ?
+                        joinpath(dirname(dirname(@__DIR__)), "data", "cases", "Prostata_bimodal", short_pat_sub, "preprocessed_volumes.h5") : ""
                 ]
                 for cp_path in candidate_paths
                     if !isempty(cp_path) && isfile(cp_path)
@@ -5915,7 +6119,7 @@ function create_metadata_window(
             "modified_by" => is_mod ? mod_user : "",
             "modified_users" => is_mod ? all_mod_users : String[],
             "assigned_user" => mod_user,
-            "last_modified" => string(Dates.now()),
+            "last_modified" => Dates.format(Dates.now(Dates.UTC), dateformat"yyyy-mm-dd\THH:MM:SS.sss") * "Z",
             "software_version" => "0.5.11",
             "summary" => Dict(
                 "num_lesions" => length(lesion_ids[]),
@@ -6012,6 +6216,26 @@ function create_metadata_window(
                 end
 
                 if has_xnat
+                    if show_status
+                        @async begin
+                            if _xnat_upload_in_progress[]
+                                save_status_text[] = "Compacting HDF5 (lossless) before XNAT upload..."
+                                save_status_color[] = ACCENT
+                            end
+                        end
+                    end
+                    for (lbl_c, p_c) in (("main", h5_active), ("edits", edits_h5))
+                        (!isempty(p_c) && isfile(p_c)) || continue
+                        try
+                            c_res = compact_hdf5_lossless!(p_c)
+                            if c_res.compacted
+                                println("[SAVE-XNAT] Lossless HDF5 compaction ($lbl_c) on $(basename(p_c)): $(round(c_res.before_bytes/1048576; digits=1)) MB -> $(round(c_res.after_bytes/1048576; digits=1)) MB (reclaimed $(round((c_res.before_bytes - c_res.after_bytes)/1048576; digits=1)) MB)"); flush(stdout)
+                            end
+                        catch e
+                            @warn "Pre-upload lossless HDF5 compaction failed for $p_c: $e"
+                        end
+                    end
+
                     _mk_prog(stage::String) = (now_b::Int64, tot_b::Int64) -> begin
                         mb_now = round(now_b / 1048576; digits=0)
                         mb_tot = max(1.0, round(tot_b / 1048576; digits=0))
@@ -6237,9 +6461,12 @@ function create_metadata_window(
         return opts_changed
     end
 
+    _patient_load_gen = Threads.Atomic{Int}(0)
+
     function _load_patient_direct(proj::String, subj::String; force_xnat_download::Bool=false)
         isempty(subj) && return
         (isempty(proj) || proj == "(None)") && return
+        my_load_gen = Threads.atomic_add!(_patient_load_gen, 1) + 1
         
         _set_xnat_progress!(5.0, "Preparing patient $subj ($proj)...")
         creds = _active_xnat_creds[]
@@ -6252,45 +6479,54 @@ function create_metadata_window(
         target_h5 = joinpath(target_dir, "$(subj)_preprocessed.h5")
         
         # 1. Local cache check (only in ~/.medeye3d/xnat_cache, skipped when force_xnat_download=true)
-        m_pat = match(r"[pP]at\d+", subj)
+        # Anchor Pat<N> at end-of-string so suffixed variants (e.g. Pat23_fused, Pat23_rabczak_recovered)
+        # remain completely isolated from Pat23's flat/repo paths.
+        m_pat = match(r"[pP]at\d+$", subj)
         short_pat = m_pat !== nothing ? "Pat" * match(r"\d+", m_pat.match).match : subj
         flat_cache_h5 = joinpath(dirname(dirname(target_dir)), "$(proj)_$(subj)_preprocessed.h5")
-        flat_short_h5 = joinpath(dirname(dirname(target_dir)), "$(proj)_$(short_pat)_preprocessed.h5")
+        flat_short_h5 = m_pat !== nothing ? joinpath(dirname(dirname(target_dir)), "$(proj)_$(short_pat)_preprocessed.h5") : ""
         # Resolve any ground-truth preprocessed HDF5 present in local repository
         repo_h5 = ""
-        if (proj == "FDM_DPI-2024-7-KRN_Lu177_PSMA_PIPELINE" || proj == "Lu177_PSMA_PIPELINE") && occursin(r"[pP]at_?6"i, subj)
-            cand = joinpath(dirname(dirname(@__DIR__)), "data", "pat_6_files", "preprocessed_volumes.h5")
-            if isfile(cand); repo_h5 = cand; end
-        elseif proj == "FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal"
-            cand = joinpath(dirname(dirname(@__DIR__)), "data", "cases", "Prostata_bimodal", short_pat, "preprocessed_volumes.h5")
-            if isfile(cand)
-                repo_h5 = cand
-            elseif occursin(r"[pP]at_?1$"i, subj) || subj == "psma_patient_all_tp"
-                cand2 = joinpath(dirname(dirname(@__DIR__)), "data", "cases", "psma_patient_all_tp", "preprocessed_volumes.h5")
-                if isfile(cand2); repo_h5 = cand2; end
+        if m_pat !== nothing
+            if (proj == "FDM_DPI-2024-7-KRN_Lu177_PSMA_PIPELINE" || proj == "Lu177_PSMA_PIPELINE") && occursin(r"[pP]at_?6$"i, subj)
+                cand = joinpath(dirname(dirname(@__DIR__)), "data", "pat_6_files", "preprocessed_volumes.h5")
+                if isfile(cand); repo_h5 = cand; end
+            elseif proj == "FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal"
+                cand = joinpath(dirname(dirname(@__DIR__)), "data", "cases", "Prostata_bimodal", short_pat, "preprocessed_volumes.h5")
+                if isfile(cand)
+                    repo_h5 = cand
+                elseif occursin(r"[pP]at_?1$"i, subj)
+                    cand2 = joinpath(dirname(dirname(@__DIR__)), "data", "cases", "psma_patient_all_tp", "preprocessed_volumes.h5")
+                    if isfile(cand2); repo_h5 = cand2; end
+                end
             end
+        elseif subj == "psma_patient_all_tp" && (proj == "FDM_DPI-2024-7-KRN_Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal_PIPELINE" || proj == "Prostata_bimodal")
+            cand2 = joinpath(dirname(dirname(@__DIR__)), "data", "cases", "psma_patient_all_tp", "preprocessed_volumes.h5")
+            if isfile(cand2); repo_h5 = cand2; end
         end
 
         remote_is_newer = false
+        dl_reason = ""
         if force_xnat_download
-            for cand_h5 in (target_h5, flat_cache_h5, flat_short_h5)
+            for cand_h5 in filter(!isempty, (target_h5, flat_cache_h5, flat_short_h5))
                 if ispath(cand_h5) || islink(cand_h5)
                     try rm(cand_h5; force=true) catch; end
                 end
             end
         else
-            cache_cands = String[target_h5, flat_cache_h5, flat_short_h5]
+            cache_cands = filter(!isempty, String[target_h5, flat_cache_h5, flat_short_h5])
             freshest_local = _select_healthy_local_h5_candidate(repo_h5, cache_cands; allow_h5clear=true)
 
             if freshest_local !== nothing
                 if creds !== nothing
                     remote_is_newer, dl_reason = try
                         XnatClient.is_remote_newer_than_local(creds, proj, subj, freshest_local)
-                    catch
+                    catch e
+                        @warn "[XNAT] Remote freshness check failed for $subj: $e"
                         (false, "check_error")
                     end
                     if remote_is_newer
-                        println("[XNAT] Newer version on XNAT for $subj ($dl_reason vs $(basename(freshest_local))) — downloading update..."); flush(stdout)
+                        println("[XNAT] Remote XNAT version differs for $subj ($dl_reason vs $(basename(freshest_local))) — downloading authoritative XNAT version..."); flush(stdout)
                     end
                 end
 
@@ -6329,7 +6565,7 @@ function create_metadata_window(
         
         # 2. Check XNAT for preprocessed HDF5 with streaming progress bar
         if creds !== nothing
-            _set_xnat_progress!(10.0, remote_is_newer ? "Downloading newer XNAT HDF5 for $subj..." : "Connecting to XNAT for $subj...")
+            _set_xnat_progress!(10.0, remote_is_newer ? "Downloading newer XNAT HDF5 ($dl_reason) for $subj..." : "Connecting to XNAT for $subj...")
             xnat_subject_status_text[] = "Status: Fetching [..]"
             xnat_subject_status_color[] = RGBf(0.35, 0.80, 1.0)
             last_prog_time = Ref(time())
@@ -6352,24 +6588,50 @@ function create_metadata_window(
             dl_force = force_xnat_download || remote_is_newer
             Threads.@spawn begin
                 ok = XnatClient.download_preprocessed_hdf5(creds, proj, subj, target_h5; force=dl_force, progress_cb=prog_cb)
+                if _patient_load_gen[] != my_load_gen
+                    println("[XNAT] Stale patient load ignored for $subj (superseded by newer selection)"); flush(stdout)
+                    return
+                end
                 if ok && isfile(target_h5) && filesize(target_h5) > 1024
+                    if remote_is_newer
+                        for stale_cand in filter(!isempty, (flat_cache_h5, flat_short_h5))
+                            if abspath(stale_cand) != abspath(target_h5)
+                                for p in (stale_cand, XnatClient._xnat_meta_path(stale_cand))
+                                    if ispath(p) || islink(p)
+                                        try rm(p; force=true) catch; end
+                                    end
+                                end
+                            end
+                        end
+                    end
                     try
                         base = replace(basename(target_h5), r"\.h5$"i => "")
                         edits_dest = joinpath(dirname(target_h5), base == "preprocessed_volumes" ? "lesion_edits.h5" : "$(base)_lesion_edits.h5")
                         XnatClient.download_lesion_edits_hdf5(creds, proj, subj, edits_dest; force=dl_force)
                     catch; end
                     _pull_and_merge_remote_shared_options!(creds, proj, subj; async_ui_sync=false)
+                    is_valid_h5 = _validate_or_repair_hdf5!(target_h5; allow_h5clear=true)
+                    _patient_load_gen[] != my_load_gen && return
                     @async begin
-                        mb_final = round(filesize(target_h5) / 1048576.0, digits=1)
-                        _set_xnat_progress!(50.0, "Downloaded $subj ($(mb_final) MB) — initializing viewer...")
-                        xnat_subject_status_text[] = "Status: PREPROCESSED [PRE]"
-                        xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
-                        _switch_to_hdf5!(target_h5)
+                        _patient_load_gen[] != my_load_gen && return
+                        if !is_valid_h5
+                            @warn "[XNAT] Downloaded remote HDF5 for $subj is corrupted/unreadable: $target_h5"
+                            xnat_subject_status_text[] = "Status: CORRUPT REMOTE H5"
+                            xnat_subject_status_color[] = RGBf(1.0, 0.35, 0.35)
+                            _set_xnat_progress!(0.0, "Remote XNAT HDF5 for $subj is corrupted/unreadable!", state=:warn)
+                        else
+                            mb_final = round(filesize(target_h5) / 1048576.0, digits=1)
+                            _set_xnat_progress!(50.0, "Downloaded $subj ($(mb_final) MB) — initializing viewer...")
+                            xnat_subject_status_text[] = "Status: PREPROCESSED [PRE]"
+                            xnat_subject_status_color[] = RGBf(0.9, 0.8, 0.2)
+                            _switch_to_hdf5!(target_h5)
+                        end
                     end
                 else
                     # 3. No preprocessed HDF5 on XNAT: run preprocessing, save local copy, and upload to XNAT!
                     println("[XNAT] No preprocessed HDF5 found on XNAT for $subj. Starting preprocessing pipeline..."); flush(stdout)
                     @async begin
+                        _patient_load_gen[] != my_load_gen && return
                         _set_xnat_progress!(15.0, "No .h5 on XNAT for $subj — running preprocessing...", state=:warn)
                         _run_preprocess_and_upload(proj, subj, target_h5; force=false)
                     end
@@ -6563,12 +6825,16 @@ function create_metadata_window(
         end
     end
 
+    _is_clearing_patient_search = Ref(false)
+
     on(tb_patient_search.stored_string) do q_str
-        _load_patient_by_query(q_str)
+        (_is_clearing_patient_search[] || q_str === nothing) && return
+        _load_patient_by_query(String(q_str))
     end
 
     on(tb_patient_search.displayed_string) do q_text
-        _filter_and_set_subjects!(query = q_text)
+        (_is_clearing_patient_search[] || q_text === nothing) && return
+        _filter_and_set_subjects!(query = String(q_text))
     end
 
     on(menu_xnat_proj.selection) do proj_name
@@ -6580,7 +6846,7 @@ function create_metadata_window(
 
     on(menu_xnat_filter.selection) do _
         is_updating_filter_opts[] && return
-        _filter_and_set_subjects!(query = tb_patient_search.displayed_string[])
+        _filter_and_set_subjects!(query = _safe_strip(tb_patient_search.displayed_string[]))
     end
 
     on(menu_xnat_subj.selection) do subj_sel
@@ -6593,6 +6859,19 @@ function create_metadata_window(
         
         subj = _parse_subject_id(subj_sel)
         isempty(subj) && return
+
+        # Clear any stale search box filter after a patient is explicitly chosen so the full
+        # list remains accessible for selecting the next patient and Fetch/Load uses the active selection.
+        if !isempty(_safe_strip(tb_patient_search.displayed_string[])) || !isempty(_safe_strip(tb_patient_search.stored_string[]))
+            _is_clearing_patient_search[] = true
+            try
+                tb_patient_search.displayed_string[] = ""
+                tb_patient_search.stored_string[] = ""
+                _filter_and_set_subjects!(query = "")
+            finally
+                _is_clearing_patient_search[] = false
+            end
+        end
         
         if occursin("[OK", subj_sel) || occursin("PROCESSED", subj_sel)
             m_u = match(r"\[OK:\s*([^\]]+)\]", subj_sel)
@@ -6660,21 +6939,58 @@ function create_metadata_window(
         _do_save_to_xnat(true)
     end
 
-    on(btn_xnat_next.clicks) do _
-        _do_save_to_xnat(false)
-        opts = menu_xnat_subj.options[]
-        cur_idx = menu_xnat_subj.i_selected[]
-        if cur_idx !== nothing && cur_idx < length(opts)
-            menu_xnat_subj.i_selected[] = cur_idx + 1
+    function _step_xnat_subject!(delta::Int; save_before::Bool=false)
+        if save_before && (_db_dirty[] || current_has_expert_edits[])
+            try; _do_save_to_xnat(false); catch; end
         end
+        if length(menu_xnat_subj.options[]) <= 1 && !isempty(_safe_strip(tb_patient_search.displayed_string[]))
+            _is_clearing_patient_search[] = true
+            try
+                tb_patient_search.displayed_string[] = ""
+                tb_patient_search.stored_string[] = ""
+                _filter_and_set_subjects!(query = "")
+            finally
+                _is_clearing_patient_search[] = false
+            end
+        end
+        opts = menu_xnat_subj.options[]
+        isempty(opts) && return false
+        (length(opts) == 1 && (opts[1] == "(Select Project First)" || opts[1] == "(No matching patients)")) && return false
+
+        sel_str = menu_xnat_subj.selection[] === nothing ? "" : string(menu_xnat_subj.selection[])
+        sel_sid = _parse_subject_id(sel_str)
+        cur_idx = if !isempty(sel_sid)
+            findfirst(o -> _parse_subject_id(o) == sel_sid, opts)
+        else
+            nothing
+        end
+        if cur_idx === nothing
+            i_sel = menu_xnat_subj.i_selected[]
+            if i_sel !== nothing && 1 <= i_sel <= length(opts)
+                cur_idx = i_sel
+            end
+        end
+        base_idx = cur_idx === nothing ? (delta > 0 ? 0 : length(opts) + 1) : cur_idx
+        target_idx = clamp(base_idx + delta, 1, length(opts))
+        (cur_idx !== nothing && target_idx == cur_idx) && return false
+
+        target_entry = opts[target_idx]
+        prev_sel = menu_xnat_subj.selection[]
+        menu_xnat_subj.i_selected[] = target_idx
+        if string(prev_sel) == string(target_entry)
+            notify(menu_xnat_subj.selection)
+        else
+            menu_xnat_subj.selection[] = target_entry
+        end
+        return true
+    end
+
+    on(btn_xnat_next.clicks) do _
+        _step_xnat_subject!(1; save_before=true)
     end
 
     on(btn_xnat_prev.clicks) do _
-        opts = menu_xnat_subj.options[]
-        cur_idx = menu_xnat_subj.i_selected[]
-        if cur_idx !== nothing && cur_idx > 1
-            menu_xnat_subj.i_selected[] = cur_idx - 1
-        end
+        _step_xnat_subject!(-1; save_before=false)
     end
 
     on(btn_xnat_preproc.clicks) do _
@@ -14403,6 +14719,8 @@ function create_metadata_window(
     _lmw_observables[:xnat_filter_menu] = menu_xnat_filter
     _lmw_observables[:xnat_filter_opts] = xnat_filter_opts
     _lmw_observables[:xnat_subj_menu] = menu_xnat_subj
+    _lmw_observables[:xnat_patient_search] = tb_patient_search
+    _lmw_observables[:step_xnat_subject] = _step_xnat_subject!
     _lmw_observables[:tb_patient_search] = tb_patient_search
     _lmw_observables[:rank_best_overlap] = _rank_best_overlap_matches
     _lmw_observables[:raw_subjects_cache] = raw_subjects_cache
@@ -14999,7 +15317,7 @@ function display_metadata_window(fig::Figure)
         return false
     end
 
-    function _pick_and_select_menu_option!(m::Makie.Menu, pos)
+    function _resolve_clicked_menu_option(m::Makie.Menu, pos)::Tuple{Union{Int, Nothing}, Union{String, Nothing}}
         try
             if hasproperty(m, :blockscene) && !isempty(m.blockscene.children)
                 menuscene = m.blockscene.children[1]
@@ -15011,18 +15329,32 @@ function display_metadata_window(fig::Figure)
                     ytrans = mp[2] - t[2]
                     matched_idx = findfirst(r -> (mp[1] >= r.origin[1] && mp[1] <= r.origin[1] + r.widths[1] &&
                                                    ytrans >= r.origin[2] && ytrans <= r.origin[2] + r.widths[2]), rects)
-                    if matched_idx !== nothing
-                        m.i_selected[] = matched_idx
-                        if !isempty(m.options[]) && matched_idx <= length(m.options[])
-                            opt_val = m.options[][matched_idx]
-                            opt_str = string(opt_val isa Pair ? opt_val[1] : opt_val)
-                            _set_menu_selection_string!(m, opt_str)
-                        end
-                        trigger_autosave()
+                    if matched_idx !== nothing && !isempty(m.options[]) && matched_idx <= length(m.options[])
+                        opt_val = m.options[][matched_idx]
+                        opt_str = string(opt_val isa Pair ? opt_val[1] : opt_val)
+                        return (matched_idx, opt_str)
                     end
                 end
             end
         catch; end
+        return (nothing, nothing)
+    end
+
+    function _apply_menu_option_click!(m::Makie.Menu, opt_str::Union{String, Nothing})
+        opt_str === nothing && return
+        prev_sel = m.selection[]
+        _set_menu_selection_string!(m, opt_str)
+        if m.selection[] == prev_sel
+            notify(m.selection)
+        end
+        xnat_menus = (
+            get(_lmw_observables, :xnat_subj_menu, nothing),
+            get(_lmw_observables, :xnat_proj_menu, nothing),
+            get(_lmw_observables, :xnat_filter_menu, nothing),
+        )
+        if !any(xm -> xm !== nothing && m === xm, xnat_menus)
+            request_autosave()
+        end
     end
 
     # Priority 100: Top-Level Modal Interceptor (Loading Lock & Dropdown Lock)
@@ -15041,9 +15373,10 @@ function display_metadata_window(fig::Figure)
             # Case A: Click inside the expanded options list scene
             if _is_inside_menu_options(pos, open_menu)
                 if event.action == Mouse.release
-                    _pick_and_select_menu_option!(open_menu, pos)
+                    _, opt_str = _resolve_clicked_menu_option(open_menu, pos)
                     try open_menu.is_open[] = false catch; end
                     _active_open_menu[] = nothing
+                    _apply_menu_option_click!(open_menu, opt_str)
                 end
                 _dropdown_event_active[] = false
                 return Consume(true) # Protect whatever was underneath the options dropdown
