@@ -609,6 +609,12 @@ References (numbers are associated with the article that is in review - here jus
 
 ---
 
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to report an issue, how to run the tests and what a pull request needs. Everyone who takes part follows the [Code of Conduct](CODE_OF_CONDUCT.md). Code is formatted in Blue style, configured in `.JuliaFormatter.toml`.
+
+---
+
 ## 🤝 Contact & Support
 
 In case of any questions, feature requests, or propositions of cooperation, post them here on Github or contact me via [LinkedIn](https://linkedin.com/in/jakub-mitura-7b2013151).
